@@ -35,6 +35,8 @@ async function handleApi(request, env, url) {
     if (request.method === "DELETE" && machinePath) return deleteMachine(request, env, machinePath[1]);
     const probePath = /^\/api\/admin\/machines\/([0-9a-f-]{36})\/probe$/i.exec(url.pathname);
     if (request.method === "POST" && probePath) return setProbePaused(request, env, probePath[1]);
+    const tokenPath = /^\/api\/admin\/machines\/([0-9a-f-]{36})\/token$/i.exec(url.pathname);
+    if (request.method === "POST" && tokenPath) return rotateIngestToken(request, env, tokenPath[1]);
     return json({ error: "not_found" }, 404);
   } catch (error) {
     console.error(error);
@@ -66,12 +68,14 @@ async function panel(request, env) {
   const from = new Date(now.getTime() - RETENTION_MS);
   const [machineRows, targetRows, measurementRows, routeRows] = await Promise.all([
     env.DB.prepare(
-      `SELECT id, name, created_at, last_seen_at, public_ipv4, check_port, role,
-              probe_paused, route_status, purity_json,
-              purity_fraud_score, purity_is_residential, purity_is_broadcast,
-              purity_ip, purity_asn, purity_as_organization, purity_reported_at
-       FROM machines
-       ORDER BY name, id`,
+      `SELECT m.id, m.name, m.created_at, m.last_seen_at, m.public_ipv4, m.check_port, m.role,
+              m.probe_paused, m.route_status, m.purity_json,
+              m.purity_fraud_score, m.purity_is_residential, m.purity_is_broadcast,
+              m.purity_ip, m.purity_asn, m.purity_as_organization, m.purity_reported_at,
+              t.token_plain AS ingest_token
+       FROM machines m
+       LEFT JOIN ingest_tokens t ON t.machine_id = m.id
+       ORDER BY m.name, m.id`,
     ).all(),
     env.DB.prepare("SELECT id, isp, label, host, port, created_at FROM targets").all(),
     env.DB.prepare(
@@ -143,6 +147,7 @@ async function panel(request, env) {
     route_status: machine.route_status,
     offline: isOffline(machine.last_seen_at, now.getTime()),
     routes: routesByMachine.get(machine.id) ?? {},
+    ingest_token: typeof machine.ingest_token === "string" && machine.ingest_token ? machine.ingest_token : null,
     purity: {
       fraud_score: machine.purity_fraud_score,
       is_residential: machine.purity_is_residential,
@@ -186,7 +191,7 @@ async function createMachine(request, env) {
   const role = parseRole(body.value?.role);
   if (!role) return json({ error: "invalid_role" }, 400);
   const id = crypto.randomUUID();
-  const token = `j16_${base64url(crypto.getRandomValues(new Uint8Array(32)))}`;
+  const token = newIngestToken();
   const createdAt = new Date().toISOString();
   await env.DB.batch([
     env.DB.prepare(
@@ -195,8 +200,8 @@ async function createMachine(request, env) {
        ) VALUES (?, ?, ?, NULL, ?, ?, ?)`,
     ).bind(id, name, createdAt, publicIpv4, checkPort, role),
     env.DB.prepare(
-      "INSERT INTO ingest_tokens (machine_id, token_hash, created_at) VALUES (?, ?, ?)",
-    ).bind(id, await sha256Hex(token), createdAt),
+      "INSERT INTO ingest_tokens (machine_id, token_hash, created_at, token_plain) VALUES (?, ?, ?, ?)",
+    ).bind(id, await sha256Hex(token), createdAt, token),
   ]);
   return json(
     { id, name, role, created_at: createdAt, public_ipv4: publicIpv4, check_port: checkPort, token },
@@ -216,6 +221,30 @@ async function deleteMachine(request, env, id) {
     env.DB.prepare("DELETE FROM machines WHERE id = ?").bind(id),
   ]);
   return json({ ok: true });
+}
+
+async function rotateIngestToken(request, env, id) {
+  const auth = await requirePanel(request, env);
+  if (auth) return auth;
+  const existing = await env.DB.prepare("SELECT id FROM machines WHERE id = ?").bind(id).first();
+  if (!existing) return json({ error: "not_found" }, 404);
+  const token = newIngestToken();
+  const createdAt = new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT INTO ingest_tokens (machine_id, token_hash, created_at, token_plain)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(machine_id) DO UPDATE SET
+       token_hash = excluded.token_hash,
+       created_at = excluded.created_at,
+       token_plain = excluded.token_plain`,
+  )
+    .bind(id, await sha256Hex(token), createdAt, token)
+    .run();
+  return json({ id, token });
+}
+
+function newIngestToken() {
+  return `j16_${base64url(crypto.getRandomValues(new Uint8Array(32)))}`;
 }
 
 async function setProbePaused(request, env, id) {

@@ -18,10 +18,11 @@ const ROLES = [
 const app = document.querySelector("#app");
 let view = sessionStorage.getItem("j16-view") === "table" ? "table" : "chart";
 let timer = 0;
-let freshToken = null;
 let formError = "";
 let draft = null;
 let skipCapture = false;
+let openInstalls = new Set();
+let openInstallFor = null;
 
 document.addEventListener("click", (event) => {
   const button = event.target.closest("button");
@@ -36,8 +37,10 @@ document.addEventListener("click", (event) => {
     logout();
   } else if (button.dataset.delete) {
     removeMachine(button.dataset.delete, button.dataset.name || "");
-  } else if (button.id === "copy-install") {
+  } else if (button.dataset.copyInstall) {
     copyInstall(button);
+  } else if (button.dataset.rotateToken) {
+    rotateToken(button.dataset.rotateToken);
   } else if (button.dataset.pause) {
     toggleProbe(button.dataset.pause, button.dataset.paused === "1");
   }
@@ -80,12 +83,15 @@ document.addEventListener("submit", (event) => {
 refresh();
 
 async function refresh() {
-  if (!skipCapture) captureDraft();
+  if (!skipCapture) {
+    captureDraft();
+    openInstalls = new Set([...document.querySelectorAll(".install-box[open]")].map((el) => el.dataset.machine));
+  }
   skipCapture = false;
   const result = await api("/api/panel");
   if (result.response.status === 401 || result.response.status === 503) {
     stopPolling();
-    freshToken = null;
+    openInstallFor = null;
     renderLogin(result.data.error);
     return;
   }
@@ -114,7 +120,8 @@ async function login(secret) {
 
 async function logout() {
   stopPolling();
-  freshToken = null;
+  openInstallFor = null;
+  openInstalls = new Set();
   draft = null;
   await api("/api/logout", { method: "POST", body: "{}" });
   renderLogin("");
@@ -137,7 +144,7 @@ async function addMachine(form) {
     refresh();
     return;
   }
-  freshToken = result.data.token;
+  openInstallFor = result.data.id;
   if (draft) draft.machine = { name: "", public_ipv4: "", check_port: "443", role: "direct" };
   formError = "";
   skipCapture = true;
@@ -186,14 +193,31 @@ async function removeMachine(id, name) {
 }
 
 async function copyInstall(button) {
-  if (!freshToken) return;
-  const command = installCommand(freshToken);
+  const input = button.closest(".install-box")?.querySelector(".install-cmd");
+  if (!input || !input.value) return;
   try {
-    await navigator.clipboard.writeText(command);
+    await navigator.clipboard.writeText(input.value);
     button.textContent = "已复制";
   } catch {
+    input.focus();
+    input.select();
     button.textContent = "请手动选择命令";
   }
+}
+
+async function rotateToken(id) {
+  if (!window.confirm("重新生成会换掉这台机器正在使用的令牌。旧探针会停止上报，需要再用新命令安装。")) return;
+  const result = await api(`/api/admin/machines/${id}/token`, { method: "POST", body: "{}" });
+  if (!result.response.ok) {
+    formError = errorText(result.data.error);
+    skipCapture = true;
+    refresh();
+    return;
+  }
+  openInstallFor = id;
+  formError = "";
+  skipCapture = true;
+  refresh();
 }
 
 function installCommand(token) {
@@ -221,7 +245,7 @@ function stopPolling() {
 
 function adminBusy() {
   const el = document.activeElement;
-  return Boolean(el && el.closest && el.closest("#add-machine, #targets, .token-once"));
+  return Boolean(el && el.closest && el.closest("#add-machine, #targets, .install-box"));
 }
 
 function captureDraft() {
@@ -314,6 +338,7 @@ function renderPanel(data) {
       if (host && window.J16Chart) window.J16Chart.mount(host, machine, data);
     }
   }
+  openInstallFor = null;
 }
 
 function adminHtml(data) {
@@ -322,7 +347,6 @@ function adminHtml(data) {
   return `
     <section class="card admin">
       <h2>机器和探测目标</h2>
-      ${freshToken ? tokenHtml() : ""}
       <p class="error">${esc(formError)}</p>
       <form id="add-machine">
         <fieldset class="role-field">
@@ -374,13 +398,22 @@ function adminHtml(data) {
     </section>`;
 }
 
-function tokenHtml() {
+function installHtml(machine) {
+  const open = openInstalls.has(machine.id) || openInstallFor === machine.id;
+  if (!machine.ingest_token) {
+    return `
+      <details class="install-box" data-machine="${esc(machine.id)}" ${open ? "open" : ""}>
+        <summary>安装命令</summary>
+        <p class="hint">添加这台机器时没有留下命令。重新生成会换掉正在使用的令牌，旧探针需要再用新命令安装。</p>
+        <div class="actions"><button type="button" data-rotate-token="${esc(machine.id)}">重新生成安装命令</button></div>
+      </details>`;
+  }
   return `
-    <div class="token-once">
-      <label for="install-cmd">安装命令</label>
-      <input id="install-cmd" class="install-cmd" readonly value="${esc(installCommand(freshToken))}" />
-      <div class="actions"><button type="button" id="copy-install">复制安装命令</button></div>
-    </div>`;
+    <details class="install-box" data-machine="${esc(machine.id)}" ${open ? "open" : ""}>
+      <summary>安装命令</summary>
+      <input class="install-cmd" readonly value="${esc(installCommand(machine.ingest_token))}" />
+      <div class="actions"><button type="button" data-copy-install="${esc(machine.id)}">复制</button></div>
+    </details>`;
 }
 
 function detectIngress(values) {
@@ -413,7 +446,7 @@ function body(data) {
 function machineCard(machine) {
   const notes = machineNotes(machine);
   const chart = `
-    <p class="hint">三条线在同一张图上。横轴只覆盖已有采样，最长 3 天。纵轴按常见延迟，尖峰单独标出，不改曲线。滚轮缩放，拖动平移，下方时间条选择区间，双击回到全部已有数据。阴影是新加坡时间 19:00–23:00。</p>
+    <p class="hint">三条线在同一张图上。时间刻度在图下，横轴只覆盖已有采样，最长 3 天。纵轴按常见延迟，尖峰标在顶边。点「完整纵轴」看全部高度。滚轮缩放，拖动平移，下方时间条选区间，双击回到全部。阴影是新加坡时间 19:00–23:00。</p>
     <div class="chart-host" data-chart="${esc(machine.id)}"></div>`;
   const route = routeHtml(machine);
   const purity = `<p>${purityHtml(machine)}</p>${machine.role === "landing" ? `<p class="hint">智能 ASN 判断尚未接入，这里只显示探针上报的原始 ASN。</p>` : ""}`;
@@ -425,7 +458,8 @@ function machineCard(machine) {
       <p class="hint">${esc(roleHint(machine.role))}</p>
       <div class="notes">${notes.map((note) => `<span class="note ${note.kind}">${esc(note.text)}</span>`).join("")}</div>
       <p class="meta">${machineMeta(machine)}</p>
-      <p class="row-actions">${itdogHtml(machine)} <button type="button" data-pause="${esc(machine.id)}" data-paused="${machine.probe_paused ? "1" : "0"}">${machine.probe_paused ? "继续探测" : "暂停探测"}</button> <button type="button" data-delete="${esc(machine.id)}" data-name="${esc(machine.name)}">删除</button></p>`;
+      <p class="row-actions">${itdogHtml(machine)} <button type="button" data-pause="${esc(machine.id)}" data-paused="${machine.probe_paused ? "1" : "0"}">${machine.probe_paused ? "继续探测" : "暂停探测"}</button> <button type="button" data-delete="${esc(machine.id)}" data-name="${esc(machine.name)}">删除</button></p>
+      ${installHtml(machine)}`;
   const bodyOrder = machine.role === "landing" ? `${purity}${chart}${route}` : machine.role === "relay" ? `${chart}${route}${purity}` : `${chart}${purity}${route}`;
   return `<article class="card">${head}${bodyOrder}</article>`;
 }
@@ -480,7 +514,7 @@ function overviewTable(data) {
   const rows = data.machines
     .map((machine) => {
       const cells = ISPS.map((isp) => `<td>${esc(latestText(machine.series[isp.key] || []))}</td>`).join("");
-      return `<tr><td>${esc(machine.name)}</td><td>${esc(roleName(machine.role))}</td><td>${esc(machine.public_ipv4 || "—")}<div>${itdogHtml(machine)}</div></td><td>${esc(purityText(machine))}</td><td>${esc(lineSummary(machine))}</td><td>${esc(statusText(machine))}</td>${cells}<td>${esc(failRate(machine))}</td><td>${esc(localTime(machine.last_seen_at))}</td></tr>`;
+      return `<tr><td>${esc(machine.name)}${installHtml(machine)}</td><td>${esc(roleName(machine.role))}</td><td>${esc(machine.public_ipv4 || "—")}<div>${itdogHtml(machine)}</div></td><td>${esc(purityText(machine))}</td><td>${esc(lineSummary(machine))}</td><td>${esc(statusText(machine))}</td>${cells}<td>${esc(failRate(machine))}</td><td>${esc(localTime(machine.last_seen_at))}</td></tr>`;
     })
     .join("");
   return `
