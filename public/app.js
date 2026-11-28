@@ -475,8 +475,10 @@ function routeHtml(machine) {
 }
 
 function routeStatusText(status) {
-  if (status === "missing_tool") return "这台 VPS 没有 traceroute，所以还没有回程结果。可另行执行 sudo apt-get install traceroute。延迟上报不受影响。";
-  if (status === "unsupported") return "traceroute 不支持 TCP 模式，没有改用 ICMP，所以没有跳点。";
+  if (status === "missing_tool") return "这台 VPS 没有 traceroute，所以还没有回程结果。重新执行安装命令时会尝试安装它。延迟上报不受影响。";
+  if (status === "unsupported") return "traceroute 不支持 TCP 模式（-T），没有改用 ICMP，所以没有跳点。延迟上报不受影响。";
+  if (status === "permission") return "已经找到 traceroute，但它没有权限做 TCP 探测，通常需要 root。没有改用 ICMP，所以没有跳点。延迟上报不受影响。";
+  if (status === "failed") return "traceroute 已运行，但这次没有得到回程跳点。延迟上报不受影响。";
   if (status === "empty") return "已经做过 TCP traceroute，没有解析到跳点。";
   return "等待探针第一次线路探测。";
 }
@@ -564,10 +566,8 @@ function purityLines(machine) {
   const asn = detail.asn || purity.asn;
   const org = detail.asOrganization || purity.as_organization;
   if (asn || org) lines.push(`ASN ${[asn, org].filter(Boolean).join(" ")}`);
-  const geo = [detail.country, detail.region, detail.city].filter(Boolean).join(" ");
+  const geo = [detail.country || detail.countryCode, detail.city].filter(Boolean).join(" ");
   if (geo) lines.push(geo);
-  if (detail.timezone) lines.push(String(detail.timezone));
-  if (detail.postalCode) lines.push(`邮编 ${detail.postalCode}`);
   if (!lines.length) lines.push("已收到上报，官方接口没有可显示的字段");
   return lines;
 }

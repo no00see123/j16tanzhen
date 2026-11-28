@@ -730,7 +730,7 @@ function officialPuritySnapshot(value) {
 
 function normalizeRouteStatus(value) {
   if (value == null || value === "") return null;
-  if (value === "missing_tool" || value === "unsupported" || value === "empty" || value === "ok") return value;
+  if (value === "missing_tool" || value === "unsupported" || value === "permission" || value === "failed" || value === "empty" || value === "ok") return value;
   return { error: true };
 }
 
