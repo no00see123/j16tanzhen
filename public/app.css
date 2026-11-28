@@ -106,7 +106,13 @@ h1 { font-size: 1.45rem; line-height: 1.2; margin: 0; }
 .note.gap { color: var(--gap); }
 
 .chart-host { margin-top: 0.4rem; }
+.chart-tools { display: flex; justify-content: flex-end; }
+.scale-toggle { color: var(--muted); }
+button.scale-toggle[aria-pressed="true"] { background: #fff; color: var(--text); border-color: var(--text); }
 .stock-chart { width: 100%; display: block; touch-action: none; cursor: crosshair; }
+.install-box { margin: 0.15rem 0 0.7rem; }
+.install-box summary { cursor: pointer; width: fit-content; }
+.lane-summary { margin: 0.2rem 0 0; color: var(--muted); font-size: 0.86rem; }
 .route h3 { margin: 0.8rem 0 0.3rem; font-size: 1rem; }
 .route ol { margin: 0.2rem 0 0.7rem; padding-left: 1.2rem; font-size: 0.86rem; }
 .install-cmd { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82rem; }
@@ -146,7 +152,6 @@ input {
 .region-row { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; }
 .region-name { min-width: 3.2rem; color: var(--muted); font-size: 0.85rem; }
 button.tiny { padding: 0.18rem 0.5rem; font-size: 0.85rem; }
-.token-once { margin: 0.75rem 0; padding: 0.75rem; border: 1px solid var(--line); border-radius: 8px; background: #f8fafc; }
 code.token { display: block; margin: 0.4rem 0; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .row-actions { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; }
 a { color: var(--telecom); }

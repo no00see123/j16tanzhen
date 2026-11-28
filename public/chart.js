@@ -6,8 +6,14 @@
   ];
   const SGT = 8 * 60 * 60 * 1000;
   const views = new Map();
-  const PLOT_H = 220;
-  const RULER_H = 44;
+  const PLOT_TOP = 22;
+  const PLOT_BOTTOM = 196;
+  const AXIS_H = 22;
+  const RULER_H = 32;
+  const CANVAS_H = PLOT_BOTTOM + AXIS_H + RULER_H;
+  const MAX_SPIKE_LABELS = 4;
+  const SPIKE_LABEL_GAP = 76;
+  const SPIKE_CLUSTER_GAP = 28;
 
   function mount(host, machine, data) {
     const retentionFrom = Date.parse(data.from);
@@ -24,11 +30,17 @@
         viewTo = span.to;
       }
     }
-    const canvas = document.createElement("canvas");
-    canvas.className = "stock-chart";
     const summary = document.createElement("p");
     summary.className = "lane-summary";
-    host.replaceChildren(summary, canvas);
+    const tools = document.createElement("div");
+    tools.className = "chart-tools";
+    const scaleButton = document.createElement("button");
+    scaleButton.type = "button";
+    scaleButton.className = "tiny scale-toggle";
+    tools.append(scaleButton);
+    const canvas = document.createElement("canvas");
+    canvas.className = "stock-chart";
+    host.replaceChildren(summary, tools, canvas);
     const state = {
       machine,
       data,
@@ -38,14 +50,28 @@
       viewTo,
       drag: null,
       follows: !saved || saved.follows,
+      fullScale: Boolean(saved && saved.fullScale),
     };
 
     function persist() {
-      views.set(machine.id, { from: state.viewFrom, to: state.viewTo, follows: state.follows });
+      views.set(machine.id, {
+        from: state.viewFrom,
+        to: state.viewTo,
+        follows: state.follows,
+        fullScale: state.fullScale,
+      });
     }
     function render() {
+      scaleButton.hidden = span.empty;
+      scaleButton.textContent = state.fullScale ? "常见延迟" : "完整纵轴";
+      scaleButton.setAttribute("aria-pressed", state.fullScale ? "true" : "false");
       paint(canvas, state);
     }
+    scaleButton.addEventListener("click", () => {
+      state.fullScale = !state.fullScale;
+      persist();
+      render();
+    });
 
     canvas.addEventListener("wheel", (event) => {
       if (span.empty) return;
@@ -132,7 +158,7 @@
   function paint(canvas, state) {
     const dpr = window.devicePixelRatio || 1;
     const width = Math.max(320, canvas.clientWidth || canvas.parentElement.clientWidth || 720);
-    const height = PLOT_H + RULER_H;
+    const height = CANVAS_H;
     canvas.style.height = `${height}px`;
     canvas.width = Math.round(width * dpr);
     canvas.height = Math.round(height * dpr);
@@ -140,28 +166,40 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
     ctx.font = "12px Segoe UI, PingFang SC, Noto Sans SC, Microsoft YaHei, sans-serif";
-    const layout = { width, height, padL: 52, padR: 12, plotTop: 16, plotBottom: PLOT_H - 12, rulerTop: PLOT_H };
+    const layout = {
+      width,
+      height,
+      padL: 48,
+      padR: 16,
+      plotTop: PLOT_TOP,
+      plotBottom: PLOT_BOTTOM,
+      rulerTop: PLOT_BOTTOM + AXIS_H,
+    };
     const visible = visiblePoints(state);
-    const scale = combinedScale(visible);
+    const scale = state.fullScale ? fullScale(visible) : typicalScale(visible);
     ctx.fillStyle = "#f8fafc";
     ctx.fillRect(layout.padL, layout.plotTop, width - layout.padL - layout.padR, layout.plotBottom - layout.plotTop);
     if (!scale) {
       ctx.fillStyle = "#5d6b7a";
       ctx.fillText("还没有可画的延迟", layout.padL + 8, (layout.plotTop + layout.plotBottom) / 2);
       drawRuler(ctx, layout, state);
+      const emptySummary = canvas.parentElement.querySelector(".lane-summary");
+      if (emptySummary) emptySummary.textContent = "还没有可画的延迟";
       return;
     }
     shadeEvenings(ctx, layout, state);
     const yOf = (ms) => layout.plotBottom - ((ms - scale.min) / (scale.max - scale.min)) * (layout.plotBottom - layout.plotTop);
     const xOf = (iso) => layout.padL + ((Date.parse(iso) - state.viewFrom) / (state.viewTo - state.viewFrom)) * (width - layout.padL - layout.padR);
     const bucketMs = state.data.bucket_seconds * 1000;
+    drawYAxis(ctx, layout, scale, yOf);
     const captions = [];
+    const spikes = [];
     for (const isp of ISPS) {
       const points = visible.filter((item) => item.isp === isp.key).map((item) => item.point);
       const local = scale.series[isp.key];
-      const spikes = points.filter((point) => typeof point.avg_ms === "number" && isSpike(point.avg_ms, local)).length;
+      const spikeCount = points.filter((point) => typeof point.avg_ms === "number" && isOffScale(point.avg_ms, scale)).length;
       captions.push(local
-        ? `${isp.name} 约 ${Math.round(local.center)} ms 抖动 ${Math.round(local.jitter)} ms${spikes ? ` 尖峰 ${spikes}` : ""}`
+        ? `${isp.name} 约 ${Math.round(local.center)} ms${spikeCount ? ` 尖峰 ${spikeCount}` : ""}`
         : `${isp.name} 无采样`);
       ctx.strokeStyle = isp.color;
       ctx.lineWidth = 1.8;
@@ -169,7 +207,7 @@
       let drawing = false;
       let previous = null;
       for (const point of points) {
-        if (typeof point.avg_ms !== "number" || isSpike(point.avg_ms, local)) {
+        if (typeof point.avg_ms !== "number" || isOffScale(point.avg_ms, scale)) {
           drawing = false;
           previous = null;
           continue;
@@ -185,27 +223,28 @@
       ctx.stroke();
       for (const point of points) {
         const x = xOf(point.t);
-        if (typeof point.avg_ms === "number" && isSpike(point.avg_ms, local)) {
-          markSpike(ctx, x, point.avg_ms > scale.max ? layout.plotTop : layout.plotBottom, point.avg_ms, isp.color);
+        if (typeof point.avg_ms === "number" && isOffScale(point.avg_ms, scale)) {
+          spikes.push({ x, value: point.avg_ms, color: isp.color });
         } else if (point.total > 0 && point.fail === point.total) {
           ctx.strokeStyle = isp.color;
+          ctx.lineWidth = 1.5;
           ctx.beginPath();
-          ctx.moveTo(x, layout.plotBottom + 2);
-          ctx.lineTo(x + 3, layout.plotBottom + 8);
-          ctx.lineTo(x - 3, layout.plotBottom + 8);
-          ctx.closePath();
+          ctx.moveTo(x, layout.plotBottom - 7);
+          ctx.lineTo(x, layout.plotBottom - 1);
           ctx.stroke();
         }
       }
     }
-    ctx.fillStyle = "#5d6b7a";
-    ctx.textAlign = "right";
-    ctx.fillText(String(Math.round(scale.max)), layout.padL - 4, layout.plotTop + 10);
-    ctx.fillText(String(Math.round(scale.min)), layout.padL - 4, layout.plotBottom);
-    ctx.textAlign = "left";
+    const clusters = clusterSpikes(spikes, SPIKE_CLUSTER_GAP);
+    for (const cluster of clusters) markSpike(ctx, cluster.x, layout.plotTop, cluster.color);
+    drawSpikeLabels(ctx, layout, labelSpikes(clusters, SPIKE_LABEL_GAP, MAX_SPIKE_LABELS));
+    drawTimeAxis(ctx, layout, state);
     drawRuler(ctx, layout, state);
     const summary = canvas.parentElement.querySelector(".lane-summary");
-    if (summary) summary.textContent = `${captions.join(" · ")} · 纵轴 ${Math.round(scale.min)}-${Math.round(scale.max)}`;
+    if (summary) {
+      const mode = state.fullScale ? "完整" : "常见";
+      summary.textContent = `${captions.join(" · ")} · 纵轴 ${Math.round(scale.min)}-${Math.round(scale.max)} ${mode}`;
+    }
   }
 
   function visiblePoints(state) {
@@ -241,17 +280,52 @@
     };
   }
 
-  function markSpike(ctx, x, y, value, color) {
+  function markSpike(ctx, x, y, color) {
     ctx.fillStyle = color;
     ctx.beginPath();
-    ctx.moveTo(x, y + 1);
-    ctx.lineTo(x + 4, y + 8);
-    ctx.lineTo(x - 4, y + 8);
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + 3.5, y + 7);
+    ctx.lineTo(x - 3.5, y + 7);
     ctx.closePath();
     ctx.fill();
-    ctx.fillStyle = "#1b2430";
-    ctx.textAlign = "left";
-    ctx.fillText(String(Math.round(value)), x + 6, y + 10);
+  }
+
+  function drawSpikeLabels(ctx, layout, labels) {
+    ctx.font = "11px Segoe UI, PingFang SC, Noto Sans SC, Microsoft YaHei, sans-serif";
+    ctx.textAlign = "center";
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "#f8fafc";
+    ctx.lineJoin = "round";
+    for (const label of labels) {
+      const text = String(Math.round(label.value));
+      const half = ctx.measureText(text).width / 2 + 2;
+      const x = clamp(label.x, layout.padL + half, layout.width - layout.padR - half);
+      const y = layout.plotTop - 6;
+      ctx.strokeText(text, x, y);
+      ctx.fillStyle = label.color;
+      ctx.fillText(text, x, y);
+    }
+  }
+
+  function drawYAxis(ctx, layout, scale, yOf) {
+    const ticks = [scale.max, scale.min + (scale.max - scale.min) / 2, scale.min];
+    ctx.font = "12px Segoe UI, PingFang SC, Noto Sans SC, Microsoft YaHei, sans-serif";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    ctx.strokeStyle = "#e7edf3";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const tick of ticks) {
+      const y = yOf(tick);
+      ctx.moveTo(layout.padL, y);
+      ctx.lineTo(layout.width - layout.padR, y);
+    }
+    ctx.stroke();
+    ctx.fillStyle = "#5d6b7a";
+    for (const tick of ticks) {
+      ctx.fillText(String(Math.round(tick)), layout.padL - 6, yOf(tick));
+    }
+    ctx.textBaseline = "alphabetic";
   }
 
   function shadeEvenings(ctx, layout, state) {
@@ -273,23 +347,46 @@
     }
   }
 
+  function drawTimeAxis(ctx, layout, state) {
+    const plotW = layout.width - layout.padL - layout.padR;
+    const ticks = timeTicks(state.viewFrom, state.viewTo, plotW);
+    ctx.font = "11px Segoe UI, PingFang SC, Noto Sans SC, Microsoft YaHei, sans-serif";
+    ctx.fillStyle = "#5d6b7a";
+    ctx.textBaseline = "alphabetic";
+    let lastRight = layout.padL;
+    for (const t of ticks) {
+      const x = layout.padL + ((t - state.viewFrom) / (state.viewTo - state.viewFrom)) * plotW;
+      const label = axisTime(t, state.viewTo - state.viewFrom);
+      const width = ctx.measureText(label).width;
+      const left = x - width / 2;
+      const right = x + width / 2;
+      if (left < layout.padL || right > layout.width - layout.padR) continue;
+      if (left < lastRight + 8) continue;
+      ctx.fillRect(x, layout.plotBottom, 1, 5);
+      ctx.textAlign = "center";
+      ctx.fillText(label, x, layout.plotBottom + 16);
+      lastRight = right;
+    }
+  }
+
   function drawRuler(ctx, layout, state) {
-    const top = layout.rulerTop + 8;
+    const top = layout.rulerTop + 6;
     const plotW = layout.width - layout.padL - layout.padR;
     ctx.fillStyle = "#e7edf3";
-    ctx.fillRect(layout.padL, top, plotW, 14);
+    ctx.fillRect(layout.padL, top, plotW, 10);
     const full = state.fullTo - state.fullFrom || 1;
     const x0 = layout.padL + ((state.viewFrom - state.fullFrom) / full) * plotW;
     const x1 = layout.padL + ((state.viewTo - state.fullFrom) / full) * plotW;
     ctx.fillStyle = "rgba(29, 111, 191, 0.35)";
-    ctx.fillRect(x0, top, Math.max(2, x1 - x0), 14);
+    ctx.fillRect(x0, top, Math.max(2, x1 - x0), 10);
+    const zoomed = state.viewFrom > state.fullFrom + 1000 || state.viewTo < state.fullTo - 1000;
+    if (!zoomed) return;
+    ctx.font = "11px Segoe UI, PingFang SC, Noto Sans SC, Microsoft YaHei, sans-serif";
     ctx.fillStyle = "#5d6b7a";
     ctx.textAlign = "left";
-    ctx.fillText(shortTime(state.fullFrom), layout.padL, layout.height - 4);
+    ctx.fillText(shortTime(state.fullFrom), layout.padL, layout.height - 2);
     ctx.textAlign = "right";
-    ctx.fillText(shortTime(state.fullTo), layout.width - layout.padR, layout.height - 4);
-    ctx.textAlign = "center";
-    ctx.fillText("新加坡晚间 19:00–23:00", layout.padL + plotW / 2, layout.height - 4);
+    ctx.fillText(shortTime(state.fullTo), layout.width - layout.padR, layout.height - 2);
   }
 
   function brushHit(layout, state, x) {
@@ -304,7 +401,7 @@
   }
 
   function layoutOf(canvas) {
-    return { width: canvas.clientWidth || 720, padL: 52, padR: 12, rulerTop: PLOT_H };
+    return { width: canvas.clientWidth || 720, padL: 48, padR: 16, rulerTop: PLOT_BOTTOM + AXIS_H };
   }
 
   function timeAt(layout, state, x) {
@@ -313,41 +410,121 @@
     return state.fullFrom + ratio * (state.fullTo - state.fullFrom);
   }
 
-  function combinedScale(visible) {
+  function valuesFor(visible, isp) {
+    return visible
+      .filter((item) => item.isp === isp && typeof item.point.avg_ms === "number")
+      .map((item) => item.point.avg_ms)
+      .sort((a, b) => a - b);
+  }
+
+  function typicalScale(visible) {
     const series = {};
-    let min = Infinity;
-    let max = -Infinity;
+    const bodies = [];
+    const centers = [];
     for (const isp of ISPS) {
-      const values = visible
-        .filter((item) => item.isp === isp.key && typeof item.point.avg_ms === "number")
-        .map((item) => item.point.avg_ms);
-      const local = robustScale(values);
-      if (!local) continue;
-      series[isp.key] = local;
-      min = Math.min(min, local.min);
-      max = Math.max(max, local.max);
+      const values = valuesFor(visible, isp.key);
+      if (!values.length) continue;
+      const center = quantile(values, 0.5);
+      const q1 = quantile(values, 0.25);
+      const q3 = quantile(values, 0.75);
+      const upper = q3 <= center * 3 ? q3 : center * 2.2;
+      const body = Math.max(upper, center + 24, 48);
+      series[isp.key] = { center, jitter: Math.max((q3 - q1) / 2, 1), max: body };
+      bodies.push(body);
+      centers.push(center);
     }
-    if (!Number.isFinite(min)) return null;
-    if (max - min < 8) max = min + 8;
-    return { min, max, series };
+    if (!centers.length) return null;
+    const anchor = Math.max(...centers);
+    let max = Math.min(Math.max(...bodies), anchor * 2.5);
+    max = Math.max(max, anchor * 1.25, 48);
+    return { min: 0, max, series, mode: "typical" };
   }
 
-  function isSpike(value, local) {
-    if (!local) return false;
-    return value > local.max || value < local.min;
+  function fullScale(visible) {
+    const series = {};
+    let max = 0;
+    let any = false;
+    for (const isp of ISPS) {
+      const values = valuesFor(visible, isp.key);
+      if (!values.length) continue;
+      any = true;
+      const center = quantile(values, 0.5);
+      const peak = values[values.length - 1];
+      series[isp.key] = { center, jitter: Math.max((quantile(values, 0.75) - quantile(values, 0.25)) / 2, 1), max: peak };
+      max = Math.max(max, peak);
+    }
+    if (!any) return null;
+    return { min: 0, max: Math.max(max * 1.05, 48), series, mode: "full" };
   }
 
-  function robustScale(values) {
-    if (!values.length) return null;
-    const sorted = values.slice().sort((a, b) => a - b);
-    const at = (portion) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.round((sorted.length - 1) * portion)))];
-    const center = at(0.5);
-    const deviations = sorted.map((value) => Math.abs(value - center)).sort((a, b) => a - b);
-    const mad = deviations[Math.floor((deviations.length - 1) / 2)] || 0;
-    let jitter = mad * 1.4826;
-    if (jitter < 1) jitter = Math.max((at(0.75) - at(0.25)) / 2, 1);
-    const pad = Math.max(jitter * 4, center * 0.2, 8);
-    return { min: Math.max(0, center - pad), max: center + pad, center, jitter };
+  function isOffScale(value, scale) {
+    if (!scale || scale.mode === "full") return false;
+    return value > scale.max;
+  }
+
+  function clusterSpikes(spikes, gap) {
+    const sorted = spikes.slice().sort((a, b) => a.x - b.x || b.value - a.value);
+    const clusters = [];
+    for (const spike of sorted) {
+      const last = clusters[clusters.length - 1];
+      if (last && last.color === spike.color && Math.abs(last.x - spike.x) < gap) {
+        last.count += 1;
+        if (spike.value > last.value) {
+          last.value = spike.value;
+          last.x = spike.x;
+        }
+        continue;
+      }
+      clusters.push({ x: spike.x, value: spike.value, color: spike.color, count: 1 });
+    }
+    return clusters;
+  }
+
+  function labelSpikes(clusters, gap, limit) {
+    const chosen = [];
+    const sorted = clusters.slice().sort((a, b) => b.value - a.value);
+    for (const cluster of sorted) {
+      if (chosen.length >= limit) break;
+      if (chosen.some((item) => Math.abs(item.x - cluster.x) < gap)) continue;
+      chosen.push(cluster);
+    }
+    return chosen.sort((a, b) => a.x - b.x);
+  }
+
+  function timeTicks(from, to, plotWidth) {
+    const span = to - from;
+    if (!(span > 0) || !(plotWidth > 0)) return [];
+    const steps = [5, 10, 15, 30, 60, 120, 180, 360, 720, 1440].map((minutes) => minutes * 60000);
+    const minGapPx = 88;
+    let step = steps[steps.length - 1];
+    for (const candidate of steps) {
+      if ((span / candidate) * minGapPx <= plotWidth) {
+        step = candidate;
+        break;
+      }
+    }
+    const ticks = [];
+    let t = Math.ceil(from / step) * step;
+    if (t < from) t += step;
+    for (; t <= to + 1; t += step) ticks.push(t);
+    return ticks;
+  }
+
+  function quantile(sorted, portion) {
+    if (!sorted.length) return 0;
+    const index = (sorted.length - 1) * portion;
+    const low = Math.floor(index);
+    const high = Math.ceil(index);
+    if (low === high) return sorted[low];
+    return sorted[low] + (sorted[high] - sorted[low]) * (index - low);
+  }
+
+  function axisTime(ms, span) {
+    const date = new Date(ms);
+    const hour = String(date.getHours()).padStart(2, "0");
+    const minute = String(date.getMinutes()).padStart(2, "0");
+    if (span >= 20 * 60 * 60 * 1000) return `${date.getMonth() + 1}/${date.getDate()} ${hour}:${minute}`;
+    return `${hour}:${minute}`;
   }
 
   function shortTime(ms) {
@@ -359,5 +536,15 @@
     return Math.min(max, Math.max(min, value));
   }
 
-  window.J16Chart = { mount };
+  function scaleFor(seriesValues, mode) {
+    const visible = [];
+    for (const isp of ISPS) {
+      for (const avg of seriesValues[isp.key] || []) {
+        if (typeof avg === "number") visible.push({ isp: isp.key, point: { avg_ms: avg, t: "1970-01-01T00:00:00.000Z" } });
+      }
+    }
+    return mode === "full" ? fullScale(visible) : typicalScale(visible);
+  }
+
+  window.J16Chart = { mount, scaleFor, timeTicks, labelSpikes, clusterSpikes };
 })();
