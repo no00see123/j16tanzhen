@@ -4,15 +4,15 @@ const ISPS = [
   { key: "mobile", name: "移动", suffix: "cm", color: "#1f8a4c" },
 ];
 
-const REGION_GROUPS = [
-  { name: "华南", items: [["广东", "gd"], ["广西", "gx"], ["海南", "hi"]] },
-  { name: "华东", items: [["上海", "sh"], ["江苏", "js"], ["浙江", "zj"], ["安徽", "ah"], ["福建", "fj"], ["江西", "jx"], ["山东", "sd"]] },
-  { name: "华北", items: [["北京", "bj"], ["天津", "tj"], ["河北", "he"], ["山西", "sx"], ["内蒙古", "nm"]] },
-  { name: "华中", items: [["河南", "ha"], ["湖北", "hb"], ["湖南", "hn"]] },
-  { name: "西南", items: [["重庆", "cq"], ["四川", "sc"], ["贵州", "gz"], ["云南", "yn"], ["西藏", "xz"]] },
-  { name: "西北", items: [["陕西", "sn"], ["甘肃", "gs"], ["青海", "qh"], ["宁夏", "nx"], ["新疆", "xj"]] },
-  { name: "东北", items: [["辽宁", "ln"], ["吉林", "jl"], ["黑龙江", "hl"]] },
-  { name: "直辖市", items: [["北京", "bj"], ["天津", "tj"], ["上海", "sh"], ["重庆", "cq"]] },
+const INGRESS = [
+  { code: "gd", name: "华南 · 广东入口", short: "华南" },
+  { code: "sh", name: "华东 · 上海入口", short: "华东" },
+  { code: "bj", name: "华北 · 北京入口", short: "华北" },
+];
+const ROLES = [
+  { value: "direct", name: "直连" },
+  { value: "relay", name: "中转" },
+  { value: "landing", name: "落地" },
 ];
 
 const app = document.querySelector("#app");
@@ -34,22 +34,25 @@ document.addEventListener("click", (event) => {
     refresh();
   } else if (button.id === "logout") {
     logout();
-  } else if (button.dataset.preset) {
-    applyPreset(button);
   } else if (button.dataset.delete) {
     removeMachine(button.dataset.delete, button.dataset.name || "");
-  } else if (button.id === "copy-token") {
-    copyToken(button);
-  } else if (button.id === "dismiss-token") {
-    freshToken = null;
-    refresh();
+  } else if (button.id === "copy-install") {
+    copyInstall(button);
   }
+});
+
+document.addEventListener("change", (event) => {
+  if (event.target.id !== "ingress") return;
+  applyIngress(event.target.value);
 });
 
 document.addEventListener("input", (event) => {
   const input = event.target;
   if (!(input instanceof HTMLInputElement) || !input.form || input.form.id !== "targets") return;
-  if (input.name.endsWith("_host")) input.form.dataset.province = "";
+  if (!input.name.endsWith("_host") && !input.name.endsWith("_port")) return;
+  const select = document.querySelector("#ingress");
+  if (select) select.value = "custom";
+  input.form.dataset.ingress = "";
 });
 
 document.addEventListener("submit", (event) => {
@@ -117,6 +120,7 @@ async function addMachine(form) {
       name: form.name.value,
       public_ipv4: form.public_ipv4.value,
       check_port: form.check_port.value,
+      role: form.role.value,
     }),
   });
   if (!result.response.ok) {
@@ -126,7 +130,7 @@ async function addMachine(form) {
     return;
   }
   freshToken = result.data.token;
-  if (draft) draft.machine = { name: "", public_ipv4: "", check_port: "443" };
+  if (draft) draft.machine = { name: "", public_ipv4: "", check_port: "443", role: "direct" };
   formError = "";
   skipCapture = true;
   refresh();
@@ -134,7 +138,7 @@ async function addMachine(form) {
 
 async function saveTargets(form) {
   formError = "";
-  const province = form.dataset.province || "";
+  const ingress = INGRESS.find((item) => item.code === form.dataset.ingress);
   const targets = [];
   for (const isp of ISPS) {
     const parsed = splitHost(form.elements[`${isp.key}_host`].value, form.elements[`${isp.key}_port`].value);
@@ -144,7 +148,7 @@ async function saveTargets(form) {
     }
     targets.push({
       isp: isp.key,
-      label: province ? `${province}${isp.name}` : isp.name,
+      label: ingress ? `${ingress.short}${isp.name}` : isp.name,
       host: parsed.host,
       port: parsed.port,
     });
@@ -173,28 +177,33 @@ async function removeMachine(id, name) {
   refresh();
 }
 
-async function copyToken(button) {
+async function copyInstall(button) {
   if (!freshToken) return;
+  const command = installCommand(freshToken);
   try {
-    await navigator.clipboard.writeText(freshToken);
+    await navigator.clipboard.writeText(command);
     button.textContent = "已复制";
   } catch {
-    button.textContent = "复制失败，请手动选择";
+    button.textContent = "请手动选择命令";
   }
 }
 
-function applyPreset(button) {
+function installCommand(token) {
+  return `curl -fsSL https://raw.githubusercontent.com/no00see123/j16tanzhen/main/probe/install.sh | bash -s -- --panel ${location.origin} --token '${token}'`;
+}
+
+function applyIngress(code) {
   const form = document.querySelector("#targets");
-  if (!form) return;
-  const code = button.dataset.preset;
-  const province = button.dataset.province;
-  form.dataset.province = province;
+  const ingress = INGRESS.find((item) => item.code === code);
+  if (!form || !ingress) {
+    if (form) form.dataset.ingress = "";
+    return;
+  }
+  form.dataset.ingress = code;
   for (const isp of ISPS) {
     form.elements[`${isp.key}_host`].value = `${code}-${isp.suffix}-v4.ip.zstaticcdn.com`;
     form.elements[`${isp.key}_port`].value = "80";
   }
-  const note = document.querySelector("#preset-note");
-  if (note) note.textContent = `已填入${province}的三个 TCP 目标，端口 80。确认后点保存。`;
 }
 
 function stopPolling() {
@@ -217,6 +226,7 @@ function captureDraft() {
           name: machine.name.value,
           public_ipv4: machine.public_ipv4.value,
           check_port: machine.check_port.value,
+          role: machine.role.value,
         }
       : null,
     targets: targets
@@ -225,7 +235,7 @@ function captureDraft() {
           port: targets.elements[`${isp.key}_port`].value,
         }]))
       : null,
-    province: targets?.dataset.province || "",
+    ingress: targets?.dataset.ingress || "",
   };
 }
 
@@ -265,7 +275,6 @@ function renderMessage(text) {
 }
 
 function renderPanel(data) {
-  const yMax = sharedMax(data.machines);
   const range = `${localTime(data.from)} – ${localTime(data.now)}`;
   const targetLine = data.targets.length
     ? data.targets.map((target) => `${ispName(target.isp)} ${target.host}:${target.port ?? 80}`).join(" · ")
@@ -290,8 +299,14 @@ function renderPanel(data) {
         ${ISPS.map((isp) => `<span style="--swatch:${isp.color}">${isp.name}</span>`).join("")}
         <span class="meta">${esc(targetLine)}</span>
       </div>
-      ${body(data, yMax)}
+      ${body(data)}
     </div>`;
+  if (view !== "table") {
+    for (const machine of data.machines) {
+      const host = document.querySelector(`[data-chart="${CSS.escape(machine.id)}"]`);
+      if (host && window.J16Chart) window.J16Chart.mount(host, machine, data);
+    }
+  }
 }
 
 function adminHtml(data) {
@@ -316,29 +331,32 @@ function adminHtml(data) {
             <label for="machine-port">本机检测端口</label>
             <input id="machine-port" name="check_port" inputmode="numeric" value="${esc(machine?.check_port || "443")}" />
           </div>
+          <div>
+            <label for="machine-role">角色</label>
+            <select id="machine-role" name="role">
+              ${ROLES.map((role) => `<option value="${role.value}" ${((machine?.role || "direct") === role.value) ? "selected" : ""}>${role.name}</option>`).join("")}
+            </select>
+          </div>
         </div>
         <div class="actions"><button class="primary" type="submit">添加机器</button></div>
       </form>
-      <form id="targets" data-province="${esc(draft?.province || "")}">
+      <form id="targets" data-ingress="${esc(draft?.ingress || detectIngress(values))}">
         <h3>共用 TCP 目标</h3>
-        <p class="hint">三个运营商各一个。点省份会一次填入该省的电信、联通、移动主机，端口 80。也可以自己改主机和端口再保存。</p>
+        <p class="hint">国际入口只有少数几个。华南走广东，华东走上海，华北走北京。也可以自己改主机和端口。</p>
+        <label for="ingress">入口</label>
+        <select id="ingress" name="ingress">
+          ${INGRESS.map((item) => `<option value="${item.code}" ${(draft?.ingress || detectIngress(values)) === item.code ? "selected" : ""}>${item.name}</option>`).join("")}
+          <option value="custom" ${(draft?.ingress || detectIngress(values)) === "custom" ? "selected" : ""}>自定义</option>
+        </select>
         <div class="grid-3">
           ${ISPS.map((isp) => `
             <div>
               <label for="${isp.key}-host">${isp.name}</label>
-              <input id="${isp.key}-host" name="${isp.key}_host" value="${esc(values[isp.key].host)}" placeholder="${isp.suffix}-v4.ip.zstaticcdn.com" />
+              <input id="${isp.key}-host" name="${isp.key}_host" value="${esc(values[isp.key].host)}" />
               <label for="${isp.key}-port">端口</label>
               <input id="${isp.key}-port" name="${isp.key}_port" inputmode="numeric" value="${esc(values[isp.key].port)}" />
             </div>`).join("")}
         </div>
-        <div class="regions">
-          ${REGION_GROUPS.map((group) => `
-            <div class="region-row">
-              <span class="region-name">${group.name}</span>
-              ${group.items.map(([name, code]) => `<button type="button" class="tiny" data-preset="${code}" data-province="${name}">${name}</button>`).join("")}
-            </div>`).join("")}
-        </div>
-        <p id="preset-note" class="hint"></p>
         <div class="actions"><button class="primary" type="submit">保存目标</button></div>
       </form>
     </section>`;
@@ -346,14 +364,20 @@ function adminHtml(data) {
 
 function tokenHtml() {
   return `
-    <div class="token-once" role="status">
-      <p>上报令牌只显示这一次。请立刻复制，面板不会再保存或显示明文。</p>
-      <code class="token" id="fresh-token">${esc(freshToken)}</code>
-      <div class="actions">
-        <button type="button" id="copy-token">复制令牌</button>
-        <button type="button" id="dismiss-token">我已保存</button>
-      </div>
+    <div class="token-once">
+      <label for="install-cmd">安装命令</label>
+      <input id="install-cmd" class="install-cmd" readonly value="${esc(installCommand(freshToken))}" />
+      <div class="actions"><button type="button" id="copy-install">复制安装命令</button></div>
     </div>`;
+}
+
+function detectIngress(values) {
+  if (draft?.ingress) return draft.ingress;
+  for (const ingress of INGRESS) {
+    const matched = ISPS.every((isp) => values[isp.key].host === `${ingress.code}-${isp.suffix}-v4.ip.zstaticcdn.com` && String(values[isp.key].port) === "80");
+    if (matched) return ingress.code;
+  }
+  return "custom";
 }
 
 function targetValues(data) {
@@ -366,43 +390,75 @@ function targetValues(data) {
   return values;
 }
 
-function body(data, yMax) {
+function body(data) {
   if (data.machines.length === 0) {
-    return `<section class="empty"><h2>还没有机器</h2><p>在上面添加工名和公网 IPv4。没有采样时曲线留空，不会画成 0 ms。</p></section>`;
+    return `<section class="empty"><h2>还没有机器</h2><p>在上面添加名称、公网 IPv4 和角色。没有采样时曲线留空，不会画成 0 ms。</p></section>`;
   }
   if (view === "table") return overviewTable(data);
-  return `<div class="stack">${data.machines.map((machine) => machineCard(machine, data, yMax)).join("")}</div>`;
+  return `<div class="stack">${data.machines.map((machine) => machineCard(machine)).join("")}</div>`;
 }
 
-function machineCard(machine, data, yMax) {
+function machineCard(machine) {
   const notes = machineNotes(machine);
-  const hasCurve = ISPS.some((isp) => (machine.series[isp.key] || []).some((point) => point.avg_ms != null));
-  return `
-    <article class="card">
+  const chart = `
+    <p class="hint">每条线用自己的常见延迟做纵轴。尖峰单独标出，不把别的机器或别的运营商拉开。滚轮缩放，拖动平移，下方时间条选择区间，双击回到近 3 天。阴影是新加坡时间 19:00–23:00。</p>
+    <div class="chart-host" data-chart="${esc(machine.id)}"></div>`;
+  const route = routeHtml(machine);
+  const purity = `<p>${purityHtml(machine)}</p>${machine.role === "landing" ? `<p class="hint">智能 ASN 判断尚未接入，这里只显示探针上报的原始 ASN。</p>` : ""}`;
+  const head = `
       <div class="card-head">
-        <h2>${esc(machine.name)}</h2>
+        <h2>${esc(machine.name)} <span class="meta">${esc(roleName(machine.role))}</span></h2>
         <p class="meta">失败率 ${esc(failRate(machine))} · 最后更新 ${esc(localTime(machine.last_seen_at))}</p>
       </div>
+      <p class="hint">${esc(roleHint(machine.role))}</p>
       <div class="notes">${notes.map((note) => `<span class="note ${note.kind}">${esc(note.text)}</span>`).join("")}</div>
       <p class="meta">${machineMeta(machine)}</p>
-      <p>${purityHtml(machine)}</p>
-      <p class="row-actions">${itdogHtml(machine)} <button type="button" data-delete="${esc(machine.id)}" data-name="${esc(machine.name)}">删除</button></p>
-      <p class="meta">${ISPS.map((isp) => `${isp.name} ${esc(latestText(machine.series[isp.key] || []))}`).join(" · ")}</p>
-      ${hasCurve ? chartSvg(machine, data, yMax) : `<p class="hint">这台机器近 3 天没有可画的延迟。缺失时段不是 0 ms。</p>`}
-    </article>`;
+      <p class="row-actions">${itdogHtml(machine)} <button type="button" data-delete="${esc(machine.id)}" data-name="${esc(machine.name)}">删除</button></p>`;
+  const bodyOrder = machine.role === "landing" ? `${purity}${chart}${route}` : machine.role === "relay" ? `${chart}${route}${purity}` : `${chart}${purity}${route}`;
+  return `<article class="card">${head}${bodyOrder}</article>`;
+}
+
+function routeHtml(machine) {
+  const routes = ISPS.map((isp) => ({ isp, sample: machine.routes?.[isp.key] })).filter((item) => item.sample);
+  if (!routes.length) {
+    return `<section class="route"><h3>回程线路</h3><p class="hint">还没有实测跳点。探针如果装了 TCP traceroute，会大约每 30 分钟上报一次；没有这个工具时，延迟上报不受影响。未识别的跳点显示未知，不会猜线路。</p></section>`;
+  }
+  return `<section class="route"><h3>回程线路</h3>${routes.map(({ isp, sample }) => `
+    <p><strong>${isp.name}</strong> · ${esc(sample.line_label || "未知")} · ${esc(localTime(sample.sampled_at))}</p>
+    <ol>${(sample.hops || []).map((hop) => `<li>${esc(hopText(hop))}</li>`).join("")}</ol>`).join("")}</section>`;
+}
+
+function hopText(hop) {
+  const bits = [`#${hop.hop}`];
+  if (hop.ip) bits.push(hop.ip);
+  if (hop.name) bits.push(hop.name);
+  if (hop.asn) bits.push(hop.asn);
+  if (hop.rtt_ms != null) bits.push(`${Math.round(hop.rtt_ms)} ms`);
+  if (bits.length === 1) bits.push("*");
+  return bits.join(" ");
+}
+
+function roleName(role) {
+  return ROLES.find((item) => item.value === role)?.name || "直连";
+}
+
+function roleHint(role) {
+  if (role === "relay") return "中转：先看三网是否稳定，再看实测回程线路。";
+  if (role === "landing") return "落地：先看纯净度、ASN 和国际互联，再看延迟。";
+  return "直连：看三网延迟是否稳、抖动多大，以及新加坡晚间。";
 }
 
 function overviewTable(data) {
   const rows = data.machines
     .map((machine) => {
       const cells = ISPS.map((isp) => `<td>${esc(latestText(machine.series[isp.key] || []))}</td>`).join("");
-      return `<tr><td>${esc(machine.name)}</td><td>${esc(machine.public_ipv4 || "—")}<div>${itdogHtml(machine)}</div></td><td>${esc(purityText(machine))}</td><td>${esc(statusText(machine))}</td>${cells}<td>${esc(failRate(machine))}</td><td>${esc(localTime(machine.last_seen_at))}</td></tr>`;
+      return `<tr><td>${esc(machine.name)}</td><td>${esc(roleName(machine.role))}</td><td>${esc(machine.public_ipv4 || "—")}<div>${itdogHtml(machine)}</div></td><td>${esc(purityText(machine))}</td><td>${esc(lineSummary(machine))}</td><td>${esc(statusText(machine))}</td>${cells}<td>${esc(failRate(machine))}</td><td>${esc(localTime(machine.last_seen_at))}</td></tr>`;
     })
     .join("");
   return `
     <div class="card" style="overflow:auto">
       <table>
-        <thead><tr><th>机器</th><th>公网 IP</th><th>纯净度</th><th>状态</th><th>电信</th><th>联通</th><th>移动</th><th>失败率</th><th>最后更新</th></tr></thead>
+        <thead><tr><th>机器</th><th>角色</th><th>公网 IP</th><th>纯净度</th><th>线路</th><th>状态</th><th>电信</th><th>联通</th><th>移动</th><th>失败率</th><th>最后更新</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>`;
@@ -503,76 +559,9 @@ function allPoints(machine) {
   return ISPS.flatMap((isp) => machine.series[isp.key] || []);
 }
 
-function sharedMax(machines) {
-  let max = 0;
-  for (const machine of machines) {
-    for (const point of allPoints(machine)) {
-      if (typeof point.max_ms === "number") max = Math.max(max, point.max_ms);
-      else if (typeof point.avg_ms === "number") max = Math.max(max, point.avg_ms);
-    }
-  }
-  return max > 0 ? max * 1.08 : 1;
-}
-
-function chartSvg(machine, data, yMax) {
-  const width = 720;
-  const height = 240;
-  const pad = { l: 46, r: 12, t: 16, b: 46 };
-  const from = Date.parse(data.from);
-  const to = Date.parse(data.now);
-  const bucketMs = data.bucket_seconds * 1000;
-  const xOf = (iso) => pad.l + ((Date.parse(iso) - from) / (to - from)) * (width - pad.l - pad.r);
-  const yOf = (ms) => pad.t + (1 - ms / yMax) * (height - pad.t - pad.b);
-  const parts = [];
-  parts.push(`<line x1="${pad.l}" y1="${yOf(0)}" x2="${width - pad.r}" y2="${yOf(0)}" stroke="#d7dee6"/>`);
-  parts.push(`<text x="4" y="${yOf(yMax) + 4}">${Math.round(yMax)}</text>`);
-  parts.push(`<text x="4" y="${yOf(0)}">0</text>`);
-  for (const fraction of [0, 0.5, 1]) {
-    const ms = from + (to - from) * fraction;
-    const x = pad.l + fraction * (width - pad.l - pad.r);
-    parts.push(`<text x="${x}" y="${height - 6}" text-anchor="${fraction === 1 ? "end" : fraction === 0 ? "start" : "middle"}">${esc(shortTime(ms))}</text>`);
-  }
-  for (const isp of ISPS) {
-    const points = machine.series[isp.key] || [];
-    const successes = points.filter((point) => point.avg_ms != null);
-    for (const group of segments(successes, bucketMs)) {
-      if (group.length < 2) continue;
-      const avg = group.map((point) => `${xOf(point.t).toFixed(1)},${yOf(point.avg_ms).toFixed(1)}`).join(" ");
-      parts.push(`<polyline fill="none" stroke="${isp.color}" stroke-width="1.6" points="${avg}"/>`);
-    }
-    for (const point of successes) {
-      const x = xOf(point.t).toFixed(1);
-      const title = `${isp.name} ${localTime(point.t)} 平均 ${Math.round(point.avg_ms)} ms，峰值 ${Math.round(point.max_ms ?? point.avg_ms)} ms，失败 ${point.fail}/${point.total}`;
-      parts.push(`<line stroke="${isp.color}" stroke-width="1.4" x1="${x}" y1="${yOf(point.min_ms ?? point.avg_ms).toFixed(1)}" x2="${x}" y2="${yOf(point.max_ms ?? point.avg_ms).toFixed(1)}"><title>${esc(title)}</title></line>`);
-      parts.push(`<circle fill="${isp.color}" cx="${x}" cy="${yOf(point.avg_ms).toFixed(1)}" r="2.4"><title>${esc(title)}</title></circle>`);
-    }
-    for (const point of points) {
-      if (!(point.total > 0 && point.fail === point.total)) continue;
-      const x = xOf(point.t);
-      const title = `${isp.name} ${localTime(point.t)} TCP 连接失败 ${point.fail}/${point.total}`;
-      const failY = height - 28;
-      parts.push(`<path class="fail-mark" stroke="${isp.color}" d="M${x.toFixed(1)} ${failY} l3.5 6 h-7 z"><title>${esc(title)}</title></path>`);
-    }
-  }
-  return `<svg class="chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="${esc(machine.name)} 近 3 天延迟">${parts.join("")}</svg>`;
-}
-
-function segments(points, bucketMs) {
-  const sorted = points.slice().sort((a, b) => (a.t < b.t ? -1 : 1));
-  const groups = [];
-  let current = [];
-  for (const point of sorted) {
-    if (current.length > 0) {
-      const previous = Date.parse(current[current.length - 1].t);
-      if (Date.parse(point.t) - previous > bucketMs * 1.5) {
-        groups.push(current);
-        current = [];
-      }
-    }
-    current.push(point);
-  }
-  if (current.length) groups.push(current);
-  return groups;
+function lineSummary(machine) {
+  const labels = ISPS.map((isp) => machine.routes?.[isp.key]?.line_label).filter(Boolean);
+  return labels.length ? labels.join(" / ") : "未知";
 }
 
 function splitHost(hostValue, portValue) {
@@ -601,6 +590,8 @@ function errorText(code) {
     invalid_ipv4: "请填写可公网访问的 IPv4。",
     invalid_port: "端口需要在 1 到 65535 之间。",
     invalid_targets: "目标主机或端口无效。",
+    invalid_role: "角色无效。",
+    invalid_route: "线路跳点无效。",
     unauthorized: "登录已失效，请重新进入。",
     not_found: "没有找到这台机器。",
     database_error: "数据库还没完成迁移，或写入失败。",

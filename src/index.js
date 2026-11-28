@@ -1,4 +1,5 @@
 const ISPS = ["telecom", "unicom", "mobile"];
+const ROLES = ["direct", "relay", "landing"];
 const BUCKET_MS = 5 * 60 * 1000;
 const RETENTION_MS = 3 * 24 * 60 * 60 * 1000;
 const OFFLINE_AFTER_MS = 15 * 60 * 1000;
@@ -61,9 +62,9 @@ async function panel(request, env) {
   if (auth) return auth;
   const now = new Date();
   const from = new Date(now.getTime() - RETENTION_MS);
-  const [machineRows, targetRows, measurementRows] = await Promise.all([
+  const [machineRows, targetRows, measurementRows, routeRows] = await Promise.all([
     env.DB.prepare(
-      `SELECT id, name, created_at, last_seen_at, public_ipv4, check_port,
+      `SELECT id, name, created_at, last_seen_at, public_ipv4, check_port, role,
               purity_fraud_score, purity_is_residential, purity_is_broadcast,
               purity_ip, purity_asn, purity_as_organization, purity_reported_at
        FROM machines
@@ -76,6 +77,14 @@ async function panel(request, env) {
        FROM measurements
        WHERE bucket_start >= ?
        ORDER BY machine_id, isp, bucket_start`,
+    )
+      .bind(from.toISOString())
+      .all(),
+    env.DB.prepare(
+      `SELECT machine_id, target_id, isp, sampled_at, hops_json, line_label
+       FROM route_samples
+       WHERE sampled_at >= ?
+       ORDER BY sampled_at DESC`,
     )
       .bind(from.toISOString())
       .all(),
@@ -95,14 +104,40 @@ async function panel(request, env) {
     else bucket.push(point);
   }
 
+  const routesByMachine = new Map();
+  for (const row of routeRows.results) {
+    let routes = routesByMachine.get(row.machine_id);
+    if (!routes) {
+      routes = {};
+      routesByMachine.set(row.machine_id, routes);
+    }
+    if (routes[row.isp]) continue;
+    let hops = [];
+    try {
+      const parsed = JSON.parse(row.hops_json);
+      if (Array.isArray(parsed)) hops = parsed;
+    } catch {
+      hops = [];
+    }
+    routes[row.isp] = {
+      target_id: row.target_id,
+      isp: row.isp,
+      sampled_at: row.sampled_at,
+      line_label: row.line_label,
+      hops,
+    };
+  }
+
   const machines = machineRows.results.map((machine) => ({
     id: machine.id,
     name: machine.name,
+    role: machine.role || "direct",
     created_at: machine.created_at,
     last_seen_at: machine.last_seen_at,
     public_ipv4: machine.public_ipv4,
     check_port: machine.check_port ?? 443,
     offline: isOffline(machine.last_seen_at, now.getTime()),
+    routes: routesByMachine.get(machine.id) ?? {},
     purity: {
       fraud_score: machine.purity_fraud_score,
       is_residential: machine.purity_is_residential,
@@ -142,21 +177,23 @@ async function createMachine(request, env) {
   if (!publicIpv4) return json({ error: "invalid_ipv4" }, 400);
   const checkPort = parsePort(body.value?.check_port, 443);
   if (checkPort == null) return json({ error: "invalid_port" }, 400);
+  const role = parseRole(body.value?.role);
+  if (!role) return json({ error: "invalid_role" }, 400);
   const id = crypto.randomUUID();
   const token = `j16_${base64url(crypto.getRandomValues(new Uint8Array(32)))}`;
   const createdAt = new Date().toISOString();
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO machines (
-         id, name, created_at, last_seen_at, public_ipv4, check_port
-       ) VALUES (?, ?, ?, NULL, ?, ?)`,
-    ).bind(id, name, createdAt, publicIpv4, checkPort),
+         id, name, created_at, last_seen_at, public_ipv4, check_port, role
+       ) VALUES (?, ?, ?, NULL, ?, ?, ?)`,
+    ).bind(id, name, createdAt, publicIpv4, checkPort, role),
     env.DB.prepare(
       "INSERT INTO ingest_tokens (machine_id, token_hash, created_at) VALUES (?, ?, ?)",
     ).bind(id, await sha256Hex(token), createdAt),
   ]);
   return json(
-    { id, name, created_at: createdAt, public_ipv4: publicIpv4, check_port: checkPort, token },
+    { id, name, role, created_at: createdAt, public_ipv4: publicIpv4, check_port: checkPort, token },
     201,
   );
 }
@@ -168,6 +205,7 @@ async function deleteMachine(request, env, id) {
   if (!existing) return json({ error: "not_found" }, 404);
   await env.DB.batch([
     env.DB.prepare("DELETE FROM measurements WHERE machine_id = ?").bind(id),
+    env.DB.prepare("DELETE FROM route_samples WHERE machine_id = ?").bind(id),
     env.DB.prepare("DELETE FROM ingest_tokens WHERE machine_id = ?").bind(id),
     env.DB.prepare("DELETE FROM machines WHERE id = ?").bind(id),
   ]);
@@ -248,14 +286,18 @@ async function ingest(request, env) {
   const purity = parsePurity(body.value?.purity);
   if (purity.error) return json({ error: purity.error }, 400);
   const hasResults = Array.isArray(body.value?.results) && body.value.results.length > 0;
-  if (!hasResults && !purity.purity) return json({ error: "invalid_results" }, 400);
+  const hasRouteInput = Array.isArray(body.value?.routes) && body.value.routes.length > 0;
+  if (!hasResults && !purity.purity && !hasRouteInput) return json({ error: "invalid_results" }, 400);
 
   const statements = [];
   let bucket = null;
   let accepted = 0;
-  if (hasResults) {
+  let targetsById = new Map();
+  if (hasResults || hasRouteInput) {
     const targetRows = await env.DB.prepare("SELECT id, isp, host, port FROM targets").all();
-    const targetsById = new Map(targetRows.results.map((row) => [row.id, row]));
+    targetsById = new Map(targetRows.results.map((row) => [row.id, row]));
+  }
+  if (hasResults) {
     const parsed = parseResults(body.value, targetsById);
     if (parsed.error) return json({ error: parsed.error }, 400);
     bucket = bucketStart(parsed.at);
@@ -298,6 +340,28 @@ async function ingest(request, env) {
       ),
     );
   }
+  let routes = { routes: [] };
+  if (hasRouteInput) {
+    routes = parseRoutes(body.value.routes, targetsById);
+    if (routes.error) return json({ error: routes.error }, 400);
+    for (const route of routes.routes) {
+      statements.push(
+        env.DB.prepare(
+          `INSERT INTO route_samples (
+             id, machine_id, target_id, isp, sampled_at, hops_json, line_label
+           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).bind(
+          crypto.randomUUID(),
+          machineId,
+          route.target.id,
+          route.target.isp,
+          route.sampled_at,
+          JSON.stringify(route.hops),
+          route.line,
+        ),
+      );
+    }
+  }
 
   const seenAt = new Date().toISOString();
   if (purity.purity) {
@@ -331,8 +395,9 @@ async function ingest(request, env) {
       env.DB.prepare("UPDATE machines SET last_seen_at = ? WHERE id = ?").bind(seenAt, machineId),
     );
   }
+  if (statements.length === 0) return json({ error: "invalid_results" }, 400);
   await env.DB.batch(statements);
-  return json({ ok: true, accepted, bucket_start: bucket, method: "tcp" });
+  return json({ ok: true, accepted, routes: routes.routes.length, bucket_start: bucket, method: "tcp" });
 }
 
 async function machineIdFromToken(request, env) {
@@ -348,7 +413,80 @@ async function machineIdFromToken(request, env) {
 
 async function purgeOldMeasurements(env) {
   const cutoff = new Date(Date.now() - RETENTION_MS).toISOString();
-  await env.DB.prepare("DELETE FROM measurements WHERE bucket_start < ?").bind(cutoff).run();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM measurements WHERE bucket_start < ?").bind(cutoff),
+    env.DB.prepare("DELETE FROM route_samples WHERE sampled_at < ?").bind(cutoff),
+  ]);
+}
+
+function parseRole(value) {
+  if (value == null || value === "") return "direct";
+  return ROLES.includes(value) ? value : null;
+}
+
+function parseRoutes(value, targetsById) {
+  if (!Array.isArray(value) || value.length < 1 || value.length > ISPS.length) return { error: "invalid_route" };
+  const seen = new Set();
+  const routes = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") return { error: "invalid_route" };
+    const target = targetsById.get(item.target_id);
+    if (!target || seen.has(target.id)) return { error: "invalid_route" };
+    if (!Array.isArray(item.hops) || item.hops.length > 40) return { error: "invalid_route" };
+    const hops = [];
+    for (const hop of item.hops) {
+      if (!hop || typeof hop !== "object") return { error: "invalid_route" };
+      if (!Number.isInteger(hop.hop) || hop.hop < 1 || hop.hop > 64) return { error: "invalid_route" };
+      let ip = null;
+      if (hop.ip != null && hop.ip !== "" && hop.ip !== "*") {
+        if (typeof hop.ip !== "string" || !isIp(hop.ip.trim())) return { error: "invalid_route" };
+        ip = hop.ip.trim();
+      }
+      let name = null;
+      if (typeof hop.name === "string" && hop.name.trim()) name = hop.name.trim().slice(0, 120);
+      let asn = null;
+      if (hop.asn != null && String(hop.asn).trim()) asn = String(hop.asn).trim().slice(0, 24);
+      let rtt = null;
+      if (hop.rtt_ms != null) {
+        if (typeof hop.rtt_ms !== "number" || !Number.isFinite(hop.rtt_ms) || hop.rtt_ms < 0 || hop.rtt_ms > 60000) {
+          return { error: "invalid_route" };
+        }
+        rtt = hop.rtt_ms;
+      }
+      hops.push({ hop: hop.hop, ip, name, asn, rtt_ms: rtt });
+    }
+    let sampled = new Date();
+    if (item.sampled_at != null) {
+      if (typeof item.sampled_at !== "string") return { error: "invalid_route" };
+      sampled = new Date(item.sampled_at);
+      if (!Number.isFinite(sampled.getTime())) return { error: "invalid_route" };
+    }
+    seen.add(target.id);
+    routes.push({
+      target,
+      hops,
+      sampled_at: sampled.toISOString(),
+      line: classifyLine(hops),
+    });
+  }
+  return { routes };
+}
+
+function classifyLine(hops) {
+  const found = new Set();
+  for (const hop of hops) {
+    const text = `${hop.name || ""} ${hop.asn || ""}`.toLowerCase();
+    const asn = String(hop.asn || "").toUpperCase().replace(/^AS/, "");
+    if (text.includes("cmin2")) found.add("CMIN2");
+    if (text.includes("cn2") || asn === "4809") found.add("CN2");
+    if (text.includes("9929") || asn === "9929") found.add("9929");
+    if (text.includes("4837") || asn === "4837") found.add("4837");
+    if (/\bcmi\b/.test(text) || asn === "58453") found.add("CMI");
+    if (/\b163\b/.test(text)) found.add("163");
+  }
+  const order = ["CN2", "CMIN2", "9929", "CMI", "4837", "163"];
+  const labels = order.filter((label) => found.has(label));
+  return labels.length ? labels.join(",") : null;
 }
 
 function emptySeries() {

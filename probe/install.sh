@@ -47,6 +47,7 @@ with open(path, "w", encoding="utf-8") as handle:
         "panel": os.environ["PANEL"].rstrip("/"),
         "token": os.environ["TOKEN"],
         "interval": int(os.environ["INTERVAL"]),
+        "route_interval": 1800,
         "timeout": 5,
     }, handle)
 os.chmod(path, 0o600)

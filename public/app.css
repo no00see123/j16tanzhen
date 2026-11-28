@@ -105,10 +105,18 @@ h1 { font-size: 1.45rem; line-height: 1.2; margin: 0; }
 .note.fail { color: var(--fail); }
 .note.gap { color: var(--gap); }
 
-.chart { width: 100%; height: auto; display: block; margin-top: 0.75rem; }
-.chart text { fill: var(--muted); font-size: 11px; }
-.band { opacity: 0.18; }
-.fail-mark { fill: none; stroke-width: 1.5; }
+.chart-host { margin-top: 0.4rem; }
+.stock-chart { width: 100%; display: block; touch-action: none; cursor: crosshair; }
+.route h3 { margin: 0.8rem 0 0.3rem; font-size: 1rem; }
+.route ol { margin: 0.2rem 0 0.7rem; padding-left: 1.2rem; font-size: 0.86rem; }
+.install-cmd { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82rem; }
+select {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0.55rem 0.65rem;
+  background: #fff;
+}
 
 table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
 th, td { text-align: left; padding: 0.55rem 0.4rem; border-bottom: 1px solid var(--line); vertical-align: top; }
