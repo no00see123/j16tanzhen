@@ -445,23 +445,40 @@ function body(data) {
 
 function machineCard(machine) {
   const notes = machineNotes(machine);
+  const role = machine.role || "direct";
   const chart = `
     <p class="hint">三条线在同一张图上。时间刻度在图下，横轴只覆盖已有采样，最长 3 天。纵轴按常见延迟，尖峰标在顶边。点「完整纵轴」看全部高度。滚轮缩放，拖动平移，下方时间条选区间，双击回到全部。阴影是新加坡时间 19:00–23:00。</p>
     <div class="chart-host" data-chart="${esc(machine.id)}"></div>`;
-  const route = routeHtml(machine);
-  const purity = `<p>${purityHtml(machine)}</p>${machine.role === "landing" ? `<p class="hint">智能 ASN 判断尚未接入，这里只显示探针上报的原始 ASN。</p>` : ""}`;
+  const purity = showsPurity(role) ? `<p>${purityHtml(machine)}</p>` : "";
+  const route = showsRoute(role) ? routeHtml(machine) : "";
+  const interconnect = showsInterconnect(role) ? interconnectHtml() : "";
   const head = `
       <div class="card-head">
-        <h2>${esc(machine.name)} <span class="meta">${esc(roleName(machine.role))}</span></h2>
+        <h2>${esc(machine.name)} <span class="meta">${esc(roleName(role))}</span></h2>
         <p class="meta">失败率 ${esc(failRate(machine))} · 最后更新 ${esc(localTime(machine.last_seen_at))}</p>
       </div>
-      <p class="hint">${esc(roleHint(machine.role))}</p>
+      <p class="hint">${esc(roleHint(role))}</p>
       <div class="notes">${notes.map((note) => `<span class="note ${note.kind}">${esc(note.text)}</span>`).join("")}</div>
       <p class="meta">${machineMeta(machine)}</p>
       <p class="row-actions">${itdogHtml(machine)} <button type="button" data-pause="${esc(machine.id)}" data-paused="${machine.probe_paused ? "1" : "0"}">${machine.probe_paused ? "继续探测" : "暂停探测"}</button> <button type="button" data-delete="${esc(machine.id)}" data-name="${esc(machine.name)}">删除</button></p>
       ${installHtml(machine)}`;
-  const bodyOrder = machine.role === "landing" ? `${purity}${chart}${route}` : machine.role === "relay" ? `${chart}${route}${purity}` : `${chart}${purity}${route}`;
-  return `<article class="card">${head}${bodyOrder}</article>`;
+  return `<article class="card">${head}${purity}${chart}${route}${interconnect}</article>`;
+}
+
+function showsPurity(role) {
+  return role !== "relay";
+}
+
+function showsRoute(role) {
+  return role !== "landing";
+}
+
+function showsInterconnect(role) {
+  return role === "direct";
+}
+
+function interconnectHtml() {
+  return `<section class="interconnect"><h3>国际互联</h3><p class="hint">还没有国际互联测量。这里不显示编造的线路或跳点。</p></section>`;
 }
 
 function routeHtml(machine) {
@@ -507,22 +524,26 @@ function roleName(role) {
 }
 
 function roleHint(role) {
-  if (role === "relay") return "中转：先看三网是否稳定，再看实测回程线路。";
-  if (role === "landing") return "落地：先看纯净度、ASN 和国际互联，再看延迟。";
-  return "直连：看三网延迟是否稳、抖动多大，以及新加坡晚间。";
+  if (role === "relay") return "中转：看延迟和回程，不看 IP 纯净度。";
+  if (role === "landing") return "落地：看 IP 纯净度，不看回程。";
+  return "直连：看 IP 纯净度、回程和国际互联。国际互联还没有实测。";
 }
 
 function overviewTable(data) {
   const rows = data.machines
     .map((machine) => {
       const cells = ISPS.map((isp) => `<td>${esc(latestText(machine.series[isp.key] || []))}</td>`).join("");
-      return `<tr><td>${esc(machine.name)}${installHtml(machine)}</td><td>${esc(roleName(machine.role))}</td><td>${esc(machine.public_ipv4 || "—")}<div>${itdogHtml(machine)}</div></td><td>${esc(purityText(machine))}</td><td>${esc(lineSummary(machine))}</td><td>${esc(statusText(machine))}</td>${cells}<td>${esc(failRate(machine))}</td><td>${esc(localTime(machine.last_seen_at))}</td></tr>`;
+      const role = machine.role || "direct";
+      const purityCell = showsPurity(role) ? esc(purityText(machine)) : "—";
+      const lineCell = showsRoute(role) ? esc(lineSummary(machine)) : "—";
+      const interconnectCell = showsInterconnect(role) ? "尚未测量" : "—";
+      return `<tr><td>${esc(machine.name)}${installHtml(machine)}</td><td>${esc(roleName(role))}</td><td>${esc(machine.public_ipv4 || "—")}<div>${itdogHtml(machine)}</div></td><td>${purityCell}</td><td>${lineCell}</td><td>${interconnectCell}</td><td>${esc(statusText(machine))}</td>${cells}<td>${esc(failRate(machine))}</td><td>${esc(localTime(machine.last_seen_at))}</td></tr>`;
     })
     .join("");
   return `
     <div class="card" style="overflow:auto">
       <table>
-        <thead><tr><th>机器</th><th>角色</th><th>公网 IP</th><th>纯净度</th><th>线路</th><th>状态</th><th>电信</th><th>联通</th><th>移动</th><th>失败率</th><th>最后更新</th></tr></thead>
+        <thead><tr><th>机器</th><th>角色</th><th>公网 IP</th><th>纯净度</th><th>线路</th><th>国际互联</th><th>状态</th><th>电信</th><th>联通</th><th>移动</th><th>失败率</th><th>最后更新</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>`;

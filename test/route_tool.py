@@ -108,6 +108,20 @@ class InstallScriptTest(unittest.TestCase):
         self.assertNotIn("region", fn)
         self.assertNotIn("人机", fn)
 
+    def test_role_visibility(self):
+        app = (ROOT / "public" / "app.js").read_text(encoding="utf-8")
+        card = app.split("function machineCard", 1)[1].split("function showsPurity", 1)[0]
+        self.assertIn("showsPurity", card)
+        self.assertIn("showsRoute", card)
+        self.assertIn("showsInterconnect", card)
+        rules = app.split("function showsPurity", 1)[1].split("function interconnectHtml", 1)[0]
+        self.assertIn('role !== "relay"', rules)
+        self.assertIn('role !== "landing"', rules)
+        self.assertIn('role === "direct"', rules)
+        placeholder = app.split("function interconnectHtml", 1)[1].split("function routeHtml", 1)[0]
+        self.assertIn("还没有国际互联测量", placeholder)
+        self.assertNotIn("人机", placeholder)
+
 
 if __name__ == "__main__":
     unittest.main()
