@@ -19,13 +19,15 @@
 
 ## 部署后要设置的 Secret
 
-在 Cloudflare 控制台打开这个 Worker 的 **Settings > Variables and Secrets**，新增 Secret：
+`PANEL_SECRET` 必须是生产环境的 **Runtime Secret（密钥）**，加在 Worker 的 Settings → Variables and Secrets 里。不要把它建成明文变量，也不要建成只在构建时可见的 Build variable。
 
 | 名称 | 用途 |
 | --- | --- |
 | `PANEL_SECRET` | 面板登录和管理接口的口令。至少 16 个字符，请换成随机字符串。 |
 
-不要把口令放进 `wrangler.jsonc`、前端或 Git。本地开发把 `.dev.vars.example` 复制为 `.dev.vars`。
+`wrangler.jsonc` 里写了 `keep_vars: true` 和 `secrets.required` 里的 `PANEL_SECRET`。明文的仪表盘变量会在 `npx wrangler deploy` 时被保留；密钥本身部署不会删掉。如果生产环境还没有这个密钥，部署会直接失败，而不会发布一个打开就报 `secret_not_configured` 的 Worker。设成密钥之后，以后的生产构建会继续用它，不用每次合并再填一次。
+
+不要把口令的值写进 `wrangler.jsonc`、前端、Git 或说明文档。本地开发把 `.dev.vars.example` 复制为 `.dev.vars`。
 
 ## 迁移和 Git 部署
 
@@ -69,5 +71,7 @@ curl -fsSL https://raw.githubusercontent.com/no00see123/j16tanzhen/main/probe/in
 ```bash
 python3 probe/j16probe.py --panel https://<your-worker>.workers.dev --token 'j16_...' --once
 ```
+
+已经装过探针时，再执行同一条安装命令会停掉旧进程，再用刚下载的代码启动。不需要先手动 kill。
 
 这个仓库不会替你把探针装到某台 VPS 上。

@@ -2,6 +2,10 @@
   "name": "j16tanzhen",
   "main": "src/index.js",
   "compatibility_date": "2026-11-28",
+  "keep_vars": true,
+  "secrets": {
+    "required": ["PANEL_SECRET"]
+  },
   "d1_databases": [
     {
       "binding": "DB",
