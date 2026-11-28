@@ -124,4 +124,14 @@ input {
   padding: 0.55rem 0.65rem;
 }
 .error { color: var(--fail); min-height: 1.4rem; }
-.actions { display: flex; gap: 0.5rem; margin-top: 0.9rem; }
+.actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.9rem; }
+.admin h3 { margin: 1.1rem 0 0.2rem; font-size: 1rem; }
+.grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0.75rem; }
+.regions { display: flex; flex-direction: column; gap: 0.45rem; margin-top: 0.8rem; }
+.region-row { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; }
+.region-name { min-width: 3.2rem; color: var(--muted); font-size: 0.85rem; }
+button.tiny { padding: 0.18rem 0.5rem; font-size: 0.85rem; }
+.token-once { margin: 0.75rem 0; padding: 0.75rem; border: 1px solid var(--line); border-radius: 8px; background: #f8fafc; }
+code.token { display: block; margin: 0.4rem 0; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.row-actions { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; }
+a { color: var(--telecom); }
