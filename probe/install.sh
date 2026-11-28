@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Install and start the j16tanzhen TCP probe. Python 3 standard library only.
+# Install and start the j16tanzhen TCP probe. The curl|bash line stays one
+# command. backtrace v1.0.8 is downloaded here into the probe directory.
 set -euo pipefail
 
 PANEL=""
@@ -7,51 +8,97 @@ TOKEN=""
 INTERVAL="10"
 PROBE_URL="${J16_PROBE_URL:-https://raw.githubusercontent.com/no00see123/j16tanzhen/main/probe/j16probe.py}"
 DIR="${J16_PROBE_DIR:-${HOME}/.j16tanzhen}"
+BACKTRACE_VERSION="v1.0.8"
 
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --panel) PANEL="${2:-}"; shift 2 ;;
-    --token) TOKEN="${2:-}"; shift 2 ;;
-    --interval) INTERVAL="${2:-}"; shift 2 ;;
-    --probe-url) PROBE_URL="${2:-}"; shift 2 ;;
-    *) echo "未知参数: $1" >&2; exit 1 ;;
+backtrace_arch() {
+  local machine="${J16_MACHINE_ARCH:-$(uname -m)}"
+  case "$machine" in
+    x86_64|amd64) echo amd64 ;;
+    aarch64|arm64) echo arm64 ;;
+    *) return 1 ;;
   esac
-done
+}
 
-if [[ -z "$PANEL" || -z "$TOKEN" ]]; then
-  echo "用法: bash install.sh --panel https://<your-worker>.workers.dev --token 'j16_...'" >&2
-  exit 1
-fi
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "需要 Python 3，探针不再安装其他依赖。" >&2
-  exit 1
-fi
-if ! [[ "$INTERVAL" =~ ^[0-9]+$ ]] || [[ "$INTERVAL" -lt 10 ]]; then
-  echo "interval 至少 10 秒。5 秒左右、机器一多就会用完 Workers 免费的每天 10 万次请求。" >&2
-  exit 1
-fi
+backtrace_tarball_url() {
+  echo "https://github.com/zhanghanyun/backtrace/releases/download/${BACKTRACE_VERSION}/backtrace-linux-${1}.tar.gz"
+}
 
-mkdir -p "$DIR"
-if [[ -n "${J16_PROBE_PY:-}" ]]; then
-  cp "$J16_PROBE_PY" "$DIR/j16probe.py"
-else
-  curl -fsSL "$PROBE_URL" -o "$DIR/j16probe.py"
-fi
-chmod 700 "$DIR/j16probe.py"
+manual_backtrace_line() {
+  local arch="$1"
+  local url
+  url="$(backtrace_tarball_url "$arch")"
+  echo "curl -fsSL '$url' -o backtrace-linux-${arch}.tar.gz && tar -xzf backtrace-linux-${arch}.tar.gz"
+}
 
-PANEL="$PANEL" TOKEN="$TOKEN" INTERVAL="$INTERVAL" DIR="$DIR" python3 - <<'PY'
-import json, os
-path = os.path.join(os.environ["DIR"], "config.json")
-with open(path, "w", encoding="utf-8") as handle:
-    json.dump({
-        "panel": os.environ["PANEL"].rstrip("/"),
-        "token": os.environ["TOKEN"],
-        "interval": int(os.environ["INTERVAL"]),
-        "route_interval": 1800,
-        "timeout": 5,
-    }, handle)
-os.chmod(path, 0o600)
-PY
+as_root() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo -n "$@"
+  else
+    return 1
+  fi
+}
+
+file_md5() {
+  if command -v md5sum >/dev/null 2>&1; then
+    md5sum "$1" | awk '{print $1}'
+    return 0
+  fi
+  if command -v md5 >/dev/null 2>&1; then
+    md5 -q "$1"
+    return 0
+  fi
+  return 1
+}
+
+ensure_backtrace() {
+  local arch url tmp archive sum expected actual extracted
+  arch="$(backtrace_arch || true)"
+  if [[ -z "$arch" ]]; then
+    echo "backtrace ${BACKTRACE_VERSION} 只有 linux amd64 和 arm64。延迟探针仍会启动。" >&2
+    return 1
+  fi
+  url="$(backtrace_tarball_url "$arch")"
+  if [[ "${J16_SKIP_BACKTRACE:-}" == "1" ]]; then
+    echo "没能下载 backtrace。延迟探针仍会启动。可另外执行这一条：" >&2
+    manual_backtrace_line "$arch" >&2
+    return 1
+  fi
+  tmp="$(mktemp -d)"
+  archive="$tmp/backtrace.tar.gz"
+  if ! curl -fsSL "$url" -o "$archive"; then
+    rm -rf "$tmp"
+    echo "没能下载 backtrace。延迟探针仍会启动。可另外执行这一条：" >&2
+    manual_backtrace_line "$arch" >&2
+    return 1
+  fi
+  if curl -fsSL "${url}.md5" -o "$tmp/sum"; then
+    expected="$(tr -d '[:space:]' < "$tmp/sum")"
+    actual="$(file_md5 "$archive" || true)"
+    if [[ -z "$actual" || "$expected" != "$actual" ]]; then
+      rm -rf "$tmp"
+      echo "backtrace 校验和不符，未安装这个压缩包。" >&2
+      return 1
+    fi
+  else
+    echo "没有拿到 backtrace 的 .md5，继续使用已下载的压缩包。" >&2
+  fi
+  tar -xzf "$archive" -C "$tmp"
+  extracted="$tmp/backtrace"
+  if [[ ! -f "$extracted" ]]; then
+    extracted="$(find "$tmp" -type f -name 'backtrace*' ! -name '*.tar.gz' ! -name 'sum' | head -n 1 || true)"
+  fi
+  if [[ -z "$extracted" || ! -f "$extracted" ]]; then
+    rm -rf "$tmp"
+    echo "压缩包里没有 backtrace 可执行文件。" >&2
+    return 1
+  fi
+  mkdir -p "$DIR"
+  install -m 755 "$extracted" "$DIR/backtrace"
+  rm -rf "$tmp"
+  printf '%s\n' "$DIR/backtrace"
+}
 
 stop_old_probe() {
   local pidfile="$DIR/probe.pid"
@@ -86,9 +133,74 @@ stop_old_probe() {
   echo "已停止旧探针 pid $old_pid"
 }
 
-stop_old_probe
+main() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --panel) PANEL="${2:-}"; shift 2 ;;
+      --token) TOKEN="${2:-}"; shift 2 ;;
+      --interval) INTERVAL="${2:-}"; shift 2 ;;
+      --probe-url) PROBE_URL="${2:-}"; shift 2 ;;
+      *) echo "未知参数: $1" >&2; exit 1 ;;
+    esac
+  done
 
-nohup python3 "$DIR/j16probe.py" --config "$DIR/config.json" >>"$DIR/probe.log" 2>&1 &
-echo $! >"$DIR/probe.pid"
-echo "探针已用当前代码在后台运行。日志: $DIR/probe.log"
-echo "再次执行安装命令会停掉旧进程并启动新代码。"
+  if [[ -z "$PANEL" || -z "$TOKEN" ]]; then
+    echo "用法: bash install.sh --panel https://<your-worker>.workers.dev --token 'j16_...'" >&2
+    exit 1
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "需要 Python 3。" >&2
+    exit 1
+  fi
+  if ! [[ "$INTERVAL" =~ ^[0-9]+$ ]] || [[ "$INTERVAL" -lt 10 ]]; then
+    echo "interval 至少 10 秒。5 秒左右、机器一多就会用完 Workers 免费的每天 10 万次请求。" >&2
+    exit 1
+  fi
+
+  mkdir -p "$DIR"
+  if [[ -n "${J16_PROBE_PY:-}" ]]; then
+    cp "$J16_PROBE_PY" "$DIR/j16probe.py"
+  else
+    curl -fsSL "$PROBE_URL" -o "$DIR/j16probe.py"
+  fi
+  chmod 700 "$DIR/j16probe.py"
+
+  local backtrace_bin=""
+  backtrace_bin="$(ensure_backtrace || true)"
+  if [[ -n "$backtrace_bin" && "$(id -u)" -ne 0 ]] && command -v setcap >/dev/null 2>&1; then
+    as_root setcap cap_net_raw+ep "$backtrace_bin" || echo "backtrace 使用 ICMP。当前用户可能没有权限，需要 root 或 cap_net_raw。" >&2
+  fi
+
+  PANEL="$PANEL" TOKEN="$TOKEN" INTERVAL="$INTERVAL" DIR="$DIR" BACKTRACE_BIN="$backtrace_bin" python3 - <<'PY'
+import json, os
+path = os.path.join(os.environ["DIR"], "config.json")
+data = {
+    "panel": os.environ["PANEL"].rstrip("/"),
+    "token": os.environ["TOKEN"],
+    "interval": int(os.environ["INTERVAL"]),
+    "route_interval": 1800,
+    "timeout": 5,
+}
+binary = os.environ.get("BACKTRACE_BIN") or ""
+if binary:
+    data["backtrace"] = binary
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(data, handle)
+os.chmod(path, 0o600)
+PY
+
+  stop_old_probe
+
+  export PATH="/usr/sbin:/sbin:/usr/bin:/bin:${PATH:-}"
+  nohup python3 "$DIR/j16probe.py" --config "$DIR/config.json" >>"$DIR/probe.log" 2>&1 &
+  echo $! >"$DIR/probe.pid"
+  echo "探针已用当前代码在后台运行。日志: $DIR/probe.log"
+  echo "再次执行安装命令会停掉旧进程并启动新代码。"
+  if [[ -n "$backtrace_bin" ]]; then
+    echo "回程使用 $backtrace_bin。第一次运行就会执行 backtrace ${BACKTRACE_VERSION}。"
+  fi
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

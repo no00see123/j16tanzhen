@@ -445,40 +445,76 @@ function body(data) {
 
 function machineCard(machine) {
   const notes = machineNotes(machine);
+  const role = machine.role || "direct";
   const chart = `
     <p class="hint">三条线在同一张图上。时间刻度在图下，横轴只覆盖已有采样，最长 3 天。纵轴按常见延迟，尖峰标在顶边。点「完整纵轴」看全部高度。滚轮缩放，拖动平移，下方时间条选区间，双击回到全部。阴影是新加坡时间 19:00–23:00。</p>
     <div class="chart-host" data-chart="${esc(machine.id)}"></div>`;
-  const route = routeHtml(machine);
-  const purity = `<p>${purityHtml(machine)}</p>${machine.role === "landing" ? `<p class="hint">智能 ASN 判断尚未接入，这里只显示探针上报的原始 ASN。</p>` : ""}`;
+  const purity = showsPurity(role) ? `<p>${purityHtml(machine)}</p>` : "";
+  const route = showsRoute(role) ? routeHtml(machine) : "";
+  const interconnect = showsInterconnect(role) ? interconnectHtml() : "";
   const head = `
       <div class="card-head">
-        <h2>${esc(machine.name)} <span class="meta">${esc(roleName(machine.role))}</span></h2>
+        <h2>${esc(machine.name)} <span class="meta">${esc(roleName(role))}</span></h2>
         <p class="meta">失败率 ${esc(failRate(machine))} · 最后更新 ${esc(localTime(machine.last_seen_at))}</p>
       </div>
-      <p class="hint">${esc(roleHint(machine.role))}</p>
+      <p class="hint">${esc(roleHint(role))}</p>
       <div class="notes">${notes.map((note) => `<span class="note ${note.kind}">${esc(note.text)}</span>`).join("")}</div>
       <p class="meta">${machineMeta(machine)}</p>
       <p class="row-actions">${itdogHtml(machine)} <button type="button" data-pause="${esc(machine.id)}" data-paused="${machine.probe_paused ? "1" : "0"}">${machine.probe_paused ? "继续探测" : "暂停探测"}</button> <button type="button" data-delete="${esc(machine.id)}" data-name="${esc(machine.name)}">删除</button></p>
       ${installHtml(machine)}`;
-  const bodyOrder = machine.role === "landing" ? `${purity}${chart}${route}` : machine.role === "relay" ? `${chart}${route}${purity}` : `${chart}${purity}${route}`;
-  return `<article class="card">${head}${bodyOrder}</article>`;
+  return `<article class="card">${head}${purity}${chart}${route}${interconnect}</article>`;
+}
+
+function showsPurity(role) {
+  return role !== "relay";
+}
+
+function showsRoute(role) {
+  return role !== "landing";
+}
+
+function showsInterconnect(role) {
+  return role === "direct";
+}
+
+function interconnectHtml() {
+  return `<section class="interconnect"><h3>国际互联</h3><p class="hint">还没有国际互联测量。这里不显示编造的线路或跳点。</p></section>`;
 }
 
 function routeHtml(machine) {
+  const report = machine.backtrace;
+  if (report && Array.isArray(report.rows) && report.rows.length) {
+    const rows = orderedBacktrace(report.rows).map((row) => `
+      <tr><td>${esc(row.city)}</td><td>${esc(ispName(row.isp))}</td><td>${esc(row.ip)}</td><td>${esc(row.result)}</td></tr>`).join("");
+    return `<section class="route"><h3>回程</h3>
+      <table class="backtrace-table"><thead><tr><th>地区</th><th>运营商</th><th>目标</th><th>回程</th></tr></thead><tbody>${rows}</tbody></table>
+      <p class="meta">${esc(localTime(report.sampled_at))}</p></section>`;
+  }
   const routes = ISPS.map((isp) => ({ isp, sample: machine.routes?.[isp.key] })).filter((item) => item.sample);
   if (!routes.length) {
-    return `<section class="route"><h3>回程线路</h3><p class="hint">${esc(routeStatusText(machine.route_status))}</p></section>`;
+    return `<section class="route"><h3>回程</h3><p class="hint">${esc(routeStatusText(machine.route_status))}</p></section>`;
   }
-  return `<section class="route"><h3>回程线路</h3>${routes.map(({ isp, sample }) => `
+  return `<section class="route"><h3>回程</h3>${routes.map(({ isp, sample }) => `
     <p><strong>${isp.name}</strong> ${esc(lineQuality(sample.line_label))} · ${esc(localTime(sample.sampled_at))}</p>
     <details><summary>实测跳点</summary><ol>${(sample.hops || []).map((hop) => `<li>${esc(hopText(hop))}</li>`).join("")}</ol></details>`).join("")}</section>`;
 }
 
+function orderedBacktrace(rows) {
+  const cities = ["北京", "上海", "广州", "成都"];
+  const rank = new Map();
+  cities.forEach((city, cityIndex) => {
+    ISPS.forEach((isp, ispIndex) => rank.set(`${city}:${isp.key}`, cityIndex * 3 + ispIndex));
+  });
+  return rows.slice().sort((a, b) => (rank.get(`${a.city}:${a.isp}`) ?? 99) - (rank.get(`${b.city}:${b.isp}`) ?? 99));
+}
+
 function routeStatusText(status) {
-  if (status === "missing_tool") return "这台 VPS 没有 traceroute，所以还没有回程结果。可另行执行 sudo apt-get install traceroute。延迟上报不受影响。";
-  if (status === "unsupported") return "traceroute 不支持 TCP 模式，没有改用 ICMP，所以没有跳点。";
-  if (status === "empty") return "已经做过 TCP traceroute，没有解析到跳点。";
-  return "等待探针第一次线路探测。";
+  if (status === "missing_tool") return "没有 backtrace 程序，所以还没有回程结果。重新执行安装命令会下载官方 v1.0.8。延迟上报不受影响。";
+  if (status === "permission") return "backtrace 没有权限发送 ICMP，通常需要 root 或 cap_net_raw。这不是缺少 traceroute。延迟上报不受影响。";
+  if (status === "unsupported") return "这次回程探测方式不可用。重新执行安装命令后会改用 backtrace。延迟上报不受影响。";
+  if (status === "failed") return "backtrace 已运行，但这次没有得到回程结果。延迟上报不受影响。";
+  if (status === "empty") return "backtrace 已运行，没有解析到北京、上海、广州、成都的三网结果。";
+  return "等待探针第一次回程探测。";
 }
 
 function lineQuality(label) {
@@ -505,22 +541,26 @@ function roleName(role) {
 }
 
 function roleHint(role) {
-  if (role === "relay") return "中转：先看三网是否稳定，再看实测回程线路。";
-  if (role === "landing") return "落地：先看纯净度、ASN 和国际互联，再看延迟。";
-  return "直连：看三网延迟是否稳、抖动多大，以及新加坡晚间。";
+  if (role === "relay") return "中转：看延迟和回程，不看 IP 纯净度。";
+  if (role === "landing") return "落地：看 IP 纯净度，不看回程。";
+  return "直连：看 IP 纯净度、回程和国际互联。国际互联还没有实测。";
 }
 
 function overviewTable(data) {
   const rows = data.machines
     .map((machine) => {
       const cells = ISPS.map((isp) => `<td>${esc(latestText(machine.series[isp.key] || []))}</td>`).join("");
-      return `<tr><td>${esc(machine.name)}${installHtml(machine)}</td><td>${esc(roleName(machine.role))}</td><td>${esc(machine.public_ipv4 || "—")}<div>${itdogHtml(machine)}</div></td><td>${esc(purityText(machine))}</td><td>${esc(lineSummary(machine))}</td><td>${esc(statusText(machine))}</td>${cells}<td>${esc(failRate(machine))}</td><td>${esc(localTime(machine.last_seen_at))}</td></tr>`;
+      const role = machine.role || "direct";
+      const purityCell = showsPurity(role) ? esc(purityText(machine)) : "—";
+      const lineCell = showsRoute(role) ? esc(lineSummary(machine)) : "—";
+      const interconnectCell = showsInterconnect(role) ? "尚未测量" : "—";
+      return `<tr><td>${esc(machine.name)}${installHtml(machine)}</td><td>${esc(roleName(role))}</td><td>${esc(machine.public_ipv4 || "—")}<div>${itdogHtml(machine)}</div></td><td>${purityCell}</td><td>${lineCell}</td><td>${interconnectCell}</td><td>${esc(statusText(machine))}</td>${cells}<td>${esc(failRate(machine))}</td><td>${esc(localTime(machine.last_seen_at))}</td></tr>`;
     })
     .join("");
   return `
     <div class="card" style="overflow:auto">
       <table>
-        <thead><tr><th>机器</th><th>角色</th><th>公网 IP</th><th>纯净度</th><th>线路</th><th>状态</th><th>电信</th><th>联通</th><th>移动</th><th>失败率</th><th>最后更新</th></tr></thead>
+        <thead><tr><th>机器</th><th>角色</th><th>公网 IP</th><th>纯净度</th><th>线路</th><th>国际互联</th><th>状态</th><th>电信</th><th>联通</th><th>移动</th><th>失败率</th><th>最后更新</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>`;
@@ -564,10 +604,8 @@ function purityLines(machine) {
   const asn = detail.asn || purity.asn;
   const org = detail.asOrganization || purity.as_organization;
   if (asn || org) lines.push(`ASN ${[asn, org].filter(Boolean).join(" ")}`);
-  const geo = [detail.country, detail.region, detail.city].filter(Boolean).join(" ");
+  const geo = [detail.country || detail.countryCode, detail.city].filter(Boolean).join(" ");
   if (geo) lines.push(geo);
-  if (detail.timezone) lines.push(String(detail.timezone));
-  if (detail.postalCode) lines.push(`邮编 ${detail.postalCode}`);
   if (!lines.length) lines.push("已收到上报，官方接口没有可显示的字段");
   return lines;
 }
@@ -649,6 +687,8 @@ function allPoints(machine) {
 }
 
 function lineSummary(machine) {
+  const rows = machine.backtrace?.rows || [];
+  if (rows.length) return orderedBacktrace(rows).map((row) => `${row.city}${ispName(row.isp)} ${row.result}`).join(" · ");
   const labels = ISPS.map((isp) => machine.routes?.[isp.key]?.line_label).filter(Boolean);
   return labels.length ? labels.join(" / ") : "未知";
 }

@@ -112,20 +112,27 @@ async function panel(request, env) {
   }
 
   const routesByMachine = new Map();
+  const backtraceByMachine = new Map();
   for (const row of routeRows.results) {
+    let parsed = null;
+    try {
+      parsed = JSON.parse(row.hops_json);
+    } catch {
+      parsed = null;
+    }
+    if (parsed && !Array.isArray(parsed) && parsed.kind === "backtrace" && Array.isArray(parsed.rows)) {
+      if (!backtraceByMachine.has(row.machine_id)) {
+        backtraceByMachine.set(row.machine_id, { sampled_at: row.sampled_at, rows: parsed.rows });
+      }
+      continue;
+    }
     let routes = routesByMachine.get(row.machine_id);
     if (!routes) {
       routes = {};
       routesByMachine.set(row.machine_id, routes);
     }
-    if (routes[row.isp]) continue;
-    let hops = [];
-    try {
-      const parsed = JSON.parse(row.hops_json);
-      if (Array.isArray(parsed)) hops = parsed;
-    } catch {
-      hops = [];
-    }
+    if (!row.isp || routes[row.isp]) continue;
+    const hops = Array.isArray(parsed) ? parsed : [];
     routes[row.isp] = {
       target_id: row.target_id,
       isp: row.isp,
@@ -147,6 +154,7 @@ async function panel(request, env) {
     route_status: machine.route_status,
     offline: isOffline(machine.last_seen_at, now.getTime()),
     routes: routesByMachine.get(machine.id) ?? {},
+    backtrace: backtraceByMachine.get(machine.id) ?? null,
     ingest_token: typeof machine.ingest_token === "string" && machine.ingest_token ? machine.ingest_token : null,
     purity: {
       fraud_score: machine.purity_fraud_score,
@@ -338,9 +346,11 @@ async function ingest(request, env) {
   if (purity.error) return json({ error: purity.error }, 400);
   const hasResults = Array.isArray(body.value?.results) && body.value.results.length > 0;
   const hasRouteInput = Array.isArray(body.value?.routes) && body.value.routes.length > 0;
+  const backtrace = parseBacktrace(body.value?.backtrace);
+  if (backtrace.error) return json({ error: "invalid_route" }, 400);
   const routeStatus = normalizeRouteStatus(body.value?.route_status);
   if (routeStatus?.error) return json({ error: "invalid_route" }, 400);
-  if (!hasResults && !purity.purity && !hasRouteInput && !routeStatus) {
+  if (!hasResults && !purity.purity && !hasRouteInput && !backtrace.rows && !routeStatus) {
     return json({ error: "invalid_results" }, 400);
   }
 
@@ -419,6 +429,20 @@ async function ingest(request, env) {
   }
 
   const seenAt = new Date().toISOString();
+  if (backtrace.rows) {
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO route_samples (
+           id, machine_id, target_id, isp, sampled_at, hops_json, line_label
+         ) VALUES (?, ?, NULL, NULL, ?, ?, NULL)`,
+      ).bind(
+        crypto.randomUUID(),
+        machineId,
+        seenAt,
+        JSON.stringify({ kind: "backtrace", rows: backtrace.rows }),
+      ),
+    );
+  }
   if (purity.purity) {
     const report = purity.purity;
     statements.push(
@@ -452,7 +476,7 @@ async function ingest(request, env) {
       env.DB.prepare("UPDATE machines SET last_seen_at = ? WHERE id = ?").bind(seenAt, machineId),
     );
   }
-  const storedRouteStatus = routes.routes.length > 0 ? "ok" : routeStatus;
+  const storedRouteStatus = backtrace.rows || routes.routes.length > 0 ? "ok" : routeStatus;
   if (storedRouteStatus) {
     statements.push(
       env.DB.prepare("UPDATE machines SET route_status = ?, last_seen_at = ? WHERE id = ?").bind(
@@ -464,7 +488,14 @@ async function ingest(request, env) {
   }
   if (statements.length === 0) return json({ error: "invalid_results" }, 400);
   await env.DB.batch(statements);
-  return json({ ok: true, accepted, routes: routes.routes.length, bucket_start: bucket, method: "tcp" });
+  return json({
+    ok: true,
+    accepted,
+    routes: routes.routes.length,
+    backtrace: backtrace.rows ? backtrace.rows.length : 0,
+    bucket_start: bucket,
+    method: "tcp",
+  });
 }
 
 async function machineIdFromToken(request, env) {
@@ -489,6 +520,27 @@ async function purgeOldMeasurements(env) {
 function parseRole(value) {
   if (value == null || value === "") return "direct";
   return ROLES.includes(value) ? value : null;
+}
+
+function parseBacktrace(value) {
+  if (value == null) return { rows: null };
+  if (!Array.isArray(value) || value.length < 1 || value.length > 12) return { error: "invalid_route" };
+  const cities = ["北京", "上海", "广州", "成都"];
+  const seen = new Set();
+  const rows = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") return { error: "invalid_route" };
+    if (!cities.includes(item.city) || !ISPS.includes(item.isp)) return { error: "invalid_route" };
+    const key = `${item.city}:${item.isp}`;
+    if (seen.has(key)) return { error: "invalid_route" };
+    seen.add(key);
+    if (typeof item.ip !== "string" || !isIp(item.ip.trim())) return { error: "invalid_route" };
+    if (typeof item.result !== "string") return { error: "invalid_route" };
+    const result = item.result.trim();
+    if (!result || [...result].length > 80) return { error: "invalid_route" };
+    rows.push({ city: item.city, isp: item.isp, ip: item.ip.trim(), result });
+  }
+  return { rows };
 }
 
 function parseRoutes(value, targetsById) {
@@ -730,7 +782,7 @@ function officialPuritySnapshot(value) {
 
 function normalizeRouteStatus(value) {
   if (value == null || value === "") return null;
-  if (value === "missing_tool" || value === "unsupported" || value === "empty" || value === "ok") return value;
+  if (value === "missing_tool" || value === "unsupported" || value === "permission" || value === "failed" || value === "empty" || value === "ok") return value;
   return { error: true };
 }
 
