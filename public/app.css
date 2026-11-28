@@ -114,6 +114,8 @@ button.scale-toggle[aria-pressed="true"] { background: #fff; color: var(--text);
 .install-box summary { cursor: pointer; width: fit-content; }
 .lane-summary { margin: 0.2rem 0 0; color: var(--muted); font-size: 0.86rem; }
 .route h3, .purity h3, .interconnect h3 { margin: 0.8rem 0 0.3rem; font-size: 1rem; }
+.backtrace-table { font-size: 0.86rem; }
+.backtrace-table th, .backtrace-table td { white-space: nowrap; }
 .route ol { margin: 0.2rem 0 0.7rem; padding-left: 1.2rem; font-size: 0.86rem; }
 .install-cmd { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82rem; }
 .role-field { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 0.9rem; padding: 0.7rem 0.8rem 0.8rem; }

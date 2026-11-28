@@ -10,7 +10,6 @@ import argparse
 import json
 import os
 import re
-import shutil
 import socket
 import subprocess
 import sys
@@ -29,7 +28,7 @@ def main():
     parser.add_argument("--token", help="This machine's ingest token")
     parser.add_argument("--interval", type=float, default=10, help="Seconds between rounds; minimum 10")
     parser.add_argument("--timeout", type=float, default=5, help="TCP and HTTP timeout in seconds")
-    parser.add_argument("--route-interval", type=float, default=1800, help="Seconds between TCP traceroute rounds")
+    parser.add_argument("--route-interval", type=float, default=1800, help="Seconds between backtrace rounds")
     parser.add_argument("--once", action="store_true", help="Run one round and exit")
     args = parser.parse_args()
     config = load_config(args)
@@ -39,12 +38,12 @@ def main():
     route_interval = float(config.get("route_interval", args.route_interval))
     if not panel.startswith(("http://", "https://")) or not token:
         raise SystemExit("需要 --panel 和 --token，或写入 config JSON。")
-    traceroute_path = config.get("traceroute") or os.environ.get("J16_TRACEROUTE") or ""
+    backtrace_path = config.get("backtrace") or os.environ.get("J16_BACKTRACE") or default_backtrace_path()
     next_route = 0.0
     while True:
         interval = probe_interval(read_interval(args))
         try:
-            paused, next_route = run_once(panel, token, timeout, route_interval, next_route, traceroute_path)
+            paused, next_route = run_once(panel, token, timeout, route_interval, next_route, backtrace_path)
         except Exception as exc:
             print(f"probe round failed: {exc}", file=sys.stderr)
             paused = False
@@ -92,7 +91,7 @@ def probe_interval(value):
     return value
 
 
-def run_once(panel, token, timeout, route_interval, next_route, traceroute_path=""):
+def run_once(panel, token, timeout, route_interval, next_route, backtrace_path=""):
     config = request_json(f"{panel}/api/probe/config", token, timeout=timeout)
     if config.get("paused"):
         print("probe paused")
@@ -124,12 +123,12 @@ def run_once(panel, token, timeout, route_interval, next_route, traceroute_path=
     else:
         print("nothing to report", file=sys.stderr)
     if route_interval > 0 and time.time() >= next_route:
-        status, routes = collect_routes(targets, timeout, traceroute_path)
+        status, rows = collect_backtrace(backtrace_path)
         body = {"route_status": status}
-        if routes:
-            body["routes"] = routes
-        route_response = request_json(f"{panel}/api/ingest", token, body, timeout=max(timeout, 20))
-        print(f"route status={status} stored={route_response.get('routes')}")
+        if rows:
+            body["backtrace"] = rows
+        route_response = request_json(f"{panel}/api/ingest", token, body, timeout=max(timeout, 30))
+        print(f"backtrace status={status} rows={route_response.get('backtrace')}")
         next_route = time.time() + max(60, route_interval)
     return False, next_route
 
@@ -150,34 +149,67 @@ def tcp_ping(host, port, timeout):
         return False, None, resolved
 
 
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+BACKTRACE_NAMES = (
+    ("北京", "电信", "telecom"),
+    ("北京", "联通", "unicom"),
+    ("北京", "移动", "mobile"),
+    ("上海", "电信", "telecom"),
+    ("上海", "联通", "unicom"),
+    ("上海", "移动", "mobile"),
+    ("广州", "电信", "telecom"),
+    ("广州", "联通", "unicom"),
+    ("广州", "移动", "mobile"),
+    ("成都", "电信", "telecom"),
+    ("成都", "联通", "unicom"),
+    ("成都", "移动", "mobile"),
+)
 _route_warned = False
-TRACEROUTE_PATHS = ("/usr/sbin/traceroute", "/usr/bin/traceroute", "/sbin/traceroute", "/bin/traceroute")
 
 
-def collect_routes(targets, timeout, traceroute_path=""):
-    global _route_warned
-    if not targets:
-        return "empty", []
-    binary, detected = locate_traceroute(traceroute_path)
-    if detected != "ok":
-        warn_route(detected)
-        return detected, []
-    routes = []
-    modes = []
-    for target in targets:
-        hops, mode = tcp_trace(binary, target["host"], int(target.get("port") or 80), timeout)
-        modes.append(mode)
-        if not hops:
-            continue
-        routes.append({"target_id": target["id"], "hops": hops})
-        print(f"route {target.get('isp')} hops={len(hops)}")
-    if routes:
-        return "ok", routes
-    for status in ("permission", "unsupported", "missing_tool", "failed"):
-        if status in modes:
-            warn_route(status)
-            return status, []
-    return "empty", []
+def default_backtrace_path():
+    candidate = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backtrace")
+    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        return candidate
+    return ""
+
+
+def collect_backtrace(path):
+    if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
+        warn_route("missing_tool")
+        return "missing_tool", []
+    try:
+        completed = subprocess.run(
+            [path],
+            capture_output=True,
+            text=True,
+            timeout=25,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        print(f"backtrace: {exc}", file=sys.stderr)
+        warn_route("failed")
+        return "failed", []
+    except OSError as exc:
+        print(f"backtrace: {exc}", file=sys.stderr)
+        if exc.errno == 13:
+            warn_route("permission")
+            return "permission", []
+        if exc.errno == 2:
+            warn_route("missing_tool")
+            return "missing_tool", []
+        warn_route("failed")
+        return "failed", []
+    text = strip_ansi(f"{completed.stdout or ''}\n{completed.stderr or ''}")
+    rows = parse_backtrace(text)
+    if permission_text(text) and not any(is_backtrace_result(row["result"]) for row in rows):
+        warn_route("permission")
+        return "permission", []
+    if rows:
+        print(f"backtrace rows={len(rows)}")
+        return "ok", rows
+    warn_route("failed" if completed.returncode else "empty")
+    return ("failed" if completed.returncode else "empty"), []
 
 
 def warn_route(status):
@@ -186,125 +218,65 @@ def warn_route(status):
         return
     _route_warned = True
     messages = {
-        "missing_tool": "traceroute 不存在。TCP 延迟继续上报。重新执行安装命令会尝试安装它。",
-        "unsupported": "traceroute 不支持 TCP 模式（-T），没有改用 ICMP。延迟继续上报。",
-        "permission": "traceroute 已找到，但没有权限做 TCP 探测。延迟继续上报。",
-        "failed": "traceroute 已运行，但这次没有得到回程跳点。延迟继续上报。",
+        "missing_tool": "没有 backtrace 程序。TCP 延迟继续上报。重新执行安装命令会下载官方 v1.0.8。",
+        "permission": "backtrace 没有权限发送 ICMP。通常需要 root 或 cap_net_raw。延迟继续上报。",
+        "failed": "backtrace 已运行，但这次没有得到回程结果。延迟继续上报。",
+        "empty": "backtrace 已运行，没有解析到三网回程结果。延迟继续上报。",
     }
     print(messages.get(status, status), file=sys.stderr)
 
 
-def locate_traceroute(preferred=""):
-    candidates = []
-    if preferred:
-        candidates.append(preferred)
-    found = shutil.which("traceroute")
-    if found:
-        candidates.append(found)
-    candidates.extend(TRACEROUTE_PATHS)
-    seen = set()
-    existing = []
-    for candidate in candidates:
-        path = candidate
-        if "/" not in candidate:
-            path = shutil.which(candidate)
-        if not path or path in seen or not os.path.isfile(path) or not os.access(path, os.X_OK):
-            continue
-        seen.add(path)
-        existing.append(path)
-        if traceroute_accepts_tcp(path):
-            return path, "ok"
-    if existing:
-        return existing[0], "unsupported"
-    return None, "missing_tool"
+def strip_ansi(text):
+    return ANSI.sub("", text or "")
 
 
-def traceroute_accepts_tcp(path):
-    try:
-        completed = subprocess.run(
-            [path, "--help"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
+def parse_backtrace(text):
+    found = {}
+    for raw in strip_ansi(text).splitlines():
+        match = re.match(
+            r"^(北京|上海|广州|成都)(电信|联通|移动)\s+(\d{1,3}(?:\.\d{1,3}){3})\s+(.+)$",
+            raw.strip(),
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    text = f"{completed.stdout or ''}\n{completed.stderr or ''}"
-    return re.search(r"(?m)(?:^|\s)-T(?:\s|,|$)", text) is not None
-
-
-def tcp_trace(binary, host, port, timeout):
-    command = [binary, "-T", "-p", str(port), "-w", "1", "-q", "1", "-m", "12", host]
-    try:
-        completed = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=max(12, timeout * 4),
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        print(f"traceroute {host}: {exc}", file=sys.stderr)
-        return [], "failed"
-    except OSError as exc:
-        print(f"traceroute {host}: {exc}", file=sys.stderr)
-        if exc.errno == 2:
-            return [], "missing_tool"
-        if exc.errno == 13:
-            return [], "permission"
-        return [], "failed"
-    output = completed.stdout or ""
-    lowered = f"{output}\n{completed.stderr or ''}".lower()
-    hops = parse_traceroute(output)
-    if hops:
-        return hops, "ok"
-    if "invalid option" in lowered or "unknown option" in lowered or "unrecognized option" in lowered or "illegal option" in lowered:
-        print(f"traceroute 不支持 TCP 模式，跳过 {host}", file=sys.stderr)
-        return [], "unsupported"
-    if "operation not permitted" in lowered or "permission denied" in lowered or "not enough privileges" in lowered or "not superuser" in lowered or "must be root" in lowered:
-        print(f"traceroute 没有权限，跳过 {host}", file=sys.stderr)
-        return [], "permission"
-    return [], "failed"
-
-
-def parse_traceroute(text):
-    hops = []
-    for line in text.splitlines():
-        match = re.match(r"^\s*(\d+)\s+(.*)$", line)
         if not match:
             continue
-        hop = int(match.group(1))
-        rest = match.group(2).strip()
-        if not rest or set(rest.replace(" ", "")) <= {"*"}:
-            hops.append({"hop": hop})
+        city, isp_name, ip, result = match.groups()
+        if not ipv4_ok(ip):
             continue
-        asn = None
-        asn_match = re.search(r"\[AS(\d+)\]", rest, re.I)
-        if asn_match:
-            asn = f"AS{asn_match.group(1)}"
-            rest = rest.replace(asn_match.group(0), " ")
-        rtt = None
-        rtt_match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*ms", rest)
-        if rtt_match:
-            rtt = float(rtt_match.group(1))
-        ip_match = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", rest)
-        ip = ip_match.group(1) if ip_match else None
-        name_match = re.match(r"([^\s(]+)", rest.strip())
-        name = None
-        if name_match and name_match.group(1) not in {ip, "*"}:
-            name = name_match.group(1)
-        item = {"hop": hop}
-        if ip:
-            item["ip"] = ip
-        if name:
-            item["name"] = name
-        if asn:
-            item["asn"] = asn
-        if rtt is not None:
-            item["rtt_ms"] = rtt
-        hops.append(item)
-    return hops
+        result = result.strip()
+        if not result:
+            continue
+        found.setdefault((city, isp_name), {"city": city, "isp": isp_key(isp_name), "ip": ip, "result": result})
+    rows = []
+    for city, isp_name, isp in BACKTRACE_NAMES:
+        row = found.get((city, isp_name))
+        if row and row["isp"] == isp:
+            rows.append(row)
+    return rows
+
+
+def isp_key(name):
+    return {"电信": "telecom", "联通": "unicom", "移动": "mobile"}[name]
+
+
+def ipv4_ok(value):
+    parts = value.split(".")
+    if len(parts) != 4:
+        return False
+    for part in parts:
+        if not part.isdigit() or part != str(int(part)) or int(part) > 255:
+            return False
+    return True
+
+
+def permission_text(text):
+    lowered = text.lower()
+    return "operation not permitted" in lowered or "permission denied" in lowered
+
+
+def is_backtrace_result(result):
+    if permission_text(result):
+        return False
+    return any(token in result for token in ("163", "CN2", "4837", "9929", "CMI", "CMIN2", "测试超时", "普通", "优质"))
 
 
 def fetch_purity(timeout):

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Install and start the j16tanzhen TCP probe. The curl|bash line stays free of
-# package-manager flags; traceroute is installed here when it is missing.
+# Install and start the j16tanzhen TCP probe. The curl|bash line stays one
+# command. backtrace v1.0.8 is downloaded here into the probe directory.
 set -euo pipefail
 
 PANEL=""
@@ -8,60 +8,26 @@ TOKEN=""
 INTERVAL="10"
 PROBE_URL="${J16_PROBE_URL:-https://raw.githubusercontent.com/no00see123/j16tanzhen/main/probe/j16probe.py}"
 DIR="${J16_PROBE_DIR:-${HOME}/.j16tanzhen}"
+BACKTRACE_VERSION="v1.0.8"
 
-find_tcp_traceroute() {
-  local candidate path seen=" "
-  local -a candidates=()
-  if [[ -n "${J16_TRACEROUTE_PATHS:-}" ]]; then
-    local IFS=:
-    read -r -a candidates <<< "$J16_TRACEROUTE_PATHS"
-  else
-    if command -v traceroute >/dev/null 2>&1; then
-      candidates+=("$(command -v traceroute)")
-    fi
-    candidates+=(/usr/sbin/traceroute /usr/bin/traceroute /sbin/traceroute /bin/traceroute)
-  fi
-  for candidate in "${candidates[@]}"; do
-    [[ -n "$candidate" && -x "$candidate" ]] || continue
-    path="$candidate"
-    if [[ "$seen" == *" $path "* ]]; then
-      continue
-    fi
-    seen+=" $path "
-    if traceroute_accepts_tcp "$path"; then
-      printf '%s\n' "$path"
-      return 0
-    fi
-  done
-  return 1
+backtrace_arch() {
+  local machine="${J16_MACHINE_ARCH:-$(uname -m)}"
+  case "$machine" in
+    x86_64|amd64) echo amd64 ;;
+    aarch64|arm64) echo arm64 ;;
+    *) return 1 ;;
+  esac
 }
 
-traceroute_accepts_tcp() {
-  local bin="$1" out
-  if command -v timeout >/dev/null 2>&1; then
-    out="$(timeout 3 "$bin" --help 2>&1 || true)"
-  else
-    out="$("$bin" --help 2>&1 || true)"
-  fi
-  printf '%s\n' "$out" | grep -Eq '(^|[[:space:]])-T([[:space:]]|,|$)'
+backtrace_tarball_url() {
+  echo "https://github.com/zhanghanyun/backtrace/releases/download/${BACKTRACE_VERSION}/backtrace-linux-${1}.tar.gz"
 }
 
-manual_install_line() {
-  if command -v apt-get >/dev/null 2>&1; then
-    echo "sudo apt-get update && sudo apt-get install -y traceroute"
-  elif command -v apt >/dev/null 2>&1; then
-    echo "sudo apt update && sudo apt install -y traceroute"
-  elif command -v dnf >/dev/null 2>&1; then
-    echo "sudo dnf install -y traceroute"
-  elif command -v yum >/dev/null 2>&1; then
-    echo "sudo yum install -y traceroute"
-  elif command -v apk >/dev/null 2>&1; then
-    echo "sudo apk add traceroute"
-  elif command -v pacman >/dev/null 2>&1; then
-    echo "sudo pacman -Sy --noconfirm traceroute"
-  else
-    echo ""
-  fi
+manual_backtrace_line() {
+  local arch="$1"
+  local url
+  url="$(backtrace_tarball_url "$arch")"
+  echo "curl -fsSL '$url' -o backtrace-linux-${arch}.tar.gz && tar -xzf backtrace-linux-${arch}.tar.gz"
 }
 
 as_root() {
@@ -74,63 +40,64 @@ as_root() {
   fi
 }
 
-try_package_install() {
-  if [[ "${J16_SKIP_PKG:-}" == "1" ]]; then
-    return 1
-  fi
-  local manager=""
-  if command -v apt-get >/dev/null 2>&1; then
-    manager="apt-get"
-  elif command -v apt >/dev/null 2>&1; then
-    manager="apt"
-  elif command -v dnf >/dev/null 2>&1; then
-    manager="dnf"
-  elif command -v yum >/dev/null 2>&1; then
-    manager="yum"
-  elif command -v apk >/dev/null 2>&1; then
-    manager="apk"
-  elif command -v pacman >/dev/null 2>&1; then
-    manager="pacman"
-  else
-    return 1
-  fi
-  echo "没有可用的 traceroute -T，正在用 ${manager} 安装 traceroute。" >&2
-  if [[ "$manager" == apt-get ]]; then
-    DEBIAN_FRONTEND=noninteractive as_root apt-get update || return 1
-    DEBIAN_FRONTEND=noninteractive as_root apt-get install -y traceroute || return 1
-  elif [[ "$manager" == apt ]]; then
-    DEBIAN_FRONTEND=noninteractive as_root apt update || return 1
-    DEBIAN_FRONTEND=noninteractive as_root apt install -y traceroute || return 1
-  elif [[ "$manager" == dnf ]]; then
-    as_root dnf install -y traceroute || return 1
-  elif [[ "$manager" == yum ]]; then
-    as_root yum install -y traceroute || return 1
-  elif [[ "$manager" == apk ]]; then
-    as_root apk add --no-cache traceroute || return 1
-  else
-    as_root pacman -Sy --noconfirm traceroute || return 1
-  fi
-}
-
-ensure_traceroute() {
-  local bin line
-  bin="$(find_tcp_traceroute || true)"
-  if [[ -z "$bin" ]]; then
-    try_package_install || true
-    bin="$(find_tcp_traceroute || true)"
-  fi
-  if [[ -n "$bin" ]]; then
-    printf '%s\n' "$bin"
+file_md5() {
+  if command -v md5sum >/dev/null 2>&1; then
+    md5sum "$1" | awk '{print $1}'
     return 0
   fi
-  line="$(manual_install_line)"
-  echo "没能自动安装 traceroute。延迟探针仍会启动。回程需要另外执行这一条：" >&2
-  if [[ -n "$line" ]]; then
-    echo "$line" >&2
-  else
-    echo "请安装 traceroute，并确认 traceroute -T 可用。" >&2
+  if command -v md5 >/dev/null 2>&1; then
+    md5 -q "$1"
+    return 0
   fi
   return 1
+}
+
+ensure_backtrace() {
+  local arch url tmp archive sum expected actual extracted
+  arch="$(backtrace_arch || true)"
+  if [[ -z "$arch" ]]; then
+    echo "backtrace ${BACKTRACE_VERSION} 只有 linux amd64 和 arm64。延迟探针仍会启动。" >&2
+    return 1
+  fi
+  url="$(backtrace_tarball_url "$arch")"
+  if [[ "${J16_SKIP_BACKTRACE:-}" == "1" ]]; then
+    echo "没能下载 backtrace。延迟探针仍会启动。可另外执行这一条：" >&2
+    manual_backtrace_line "$arch" >&2
+    return 1
+  fi
+  tmp="$(mktemp -d)"
+  archive="$tmp/backtrace.tar.gz"
+  if ! curl -fsSL "$url" -o "$archive"; then
+    rm -rf "$tmp"
+    echo "没能下载 backtrace。延迟探针仍会启动。可另外执行这一条：" >&2
+    manual_backtrace_line "$arch" >&2
+    return 1
+  fi
+  if curl -fsSL "${url}.md5" -o "$tmp/sum"; then
+    expected="$(tr -d '[:space:]' < "$tmp/sum")"
+    actual="$(file_md5 "$archive" || true)"
+    if [[ -z "$actual" || "$expected" != "$actual" ]]; then
+      rm -rf "$tmp"
+      echo "backtrace 校验和不符，未安装这个压缩包。" >&2
+      return 1
+    fi
+  else
+    echo "没有拿到 backtrace 的 .md5，继续使用已下载的压缩包。" >&2
+  fi
+  tar -xzf "$archive" -C "$tmp"
+  extracted="$tmp/backtrace"
+  if [[ ! -f "$extracted" ]]; then
+    extracted="$(find "$tmp" -type f -name 'backtrace*' ! -name '*.tar.gz' ! -name 'sum' | head -n 1 || true)"
+  fi
+  if [[ -z "$extracted" || ! -f "$extracted" ]]; then
+    rm -rf "$tmp"
+    echo "压缩包里没有 backtrace 可执行文件。" >&2
+    return 1
+  fi
+  mkdir -p "$DIR"
+  install -m 755 "$extracted" "$DIR/backtrace"
+  rm -rf "$tmp"
+  printf '%s\n' "$DIR/backtrace"
 }
 
 stop_old_probe() {
@@ -198,13 +165,13 @@ main() {
   fi
   chmod 700 "$DIR/j16probe.py"
 
-  local trace_bin=""
-  trace_bin="$(ensure_traceroute || true)"
-  if [[ -n "$trace_bin" && "$(id -u)" -ne 0 ]] && command -v setcap >/dev/null 2>&1; then
-    as_root setcap cap_net_raw+ep "$trace_bin" || echo "traceroute -T 可能需要 root 才能发出 TCP 探测。" >&2
+  local backtrace_bin=""
+  backtrace_bin="$(ensure_backtrace || true)"
+  if [[ -n "$backtrace_bin" && "$(id -u)" -ne 0 ]] && command -v setcap >/dev/null 2>&1; then
+    as_root setcap cap_net_raw+ep "$backtrace_bin" || echo "backtrace 使用 ICMP。当前用户可能没有权限，需要 root 或 cap_net_raw。" >&2
   fi
 
-  PANEL="$PANEL" TOKEN="$TOKEN" INTERVAL="$INTERVAL" DIR="$DIR" TRACE_BIN="$trace_bin" python3 - <<'PY'
+  PANEL="$PANEL" TOKEN="$TOKEN" INTERVAL="$INTERVAL" DIR="$DIR" BACKTRACE_BIN="$backtrace_bin" python3 - <<'PY'
 import json, os
 path = os.path.join(os.environ["DIR"], "config.json")
 data = {
@@ -214,9 +181,9 @@ data = {
     "route_interval": 1800,
     "timeout": 5,
 }
-trace = os.environ.get("TRACE_BIN") or ""
-if trace:
-    data["traceroute"] = trace
+binary = os.environ.get("BACKTRACE_BIN") or ""
+if binary:
+    data["backtrace"] = binary
 with open(path, "w", encoding="utf-8") as handle:
     json.dump(data, handle)
 os.chmod(path, 0o600)
@@ -229,8 +196,8 @@ PY
   echo $! >"$DIR/probe.pid"
   echo "探针已用当前代码在后台运行。日志: $DIR/probe.log"
   echo "再次执行安装命令会停掉旧进程并启动新代码。"
-  if [[ -n "$trace_bin" ]]; then
-    echo "回程使用 $trace_bin。第一次运行就会做 TCP traceroute。"
+  if [[ -n "$backtrace_bin" ]]; then
+    echo "回程使用 $backtrace_bin。第一次运行就会执行 backtrace ${BACKTRACE_VERSION}。"
   fi
 }
 

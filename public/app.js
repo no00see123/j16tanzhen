@@ -482,22 +482,39 @@ function interconnectHtml() {
 }
 
 function routeHtml(machine) {
+  const report = machine.backtrace;
+  if (report && Array.isArray(report.rows) && report.rows.length) {
+    const rows = orderedBacktrace(report.rows).map((row) => `
+      <tr><td>${esc(row.city)}</td><td>${esc(ispName(row.isp))}</td><td>${esc(row.ip)}</td><td>${esc(row.result)}</td></tr>`).join("");
+    return `<section class="route"><h3>回程</h3>
+      <table class="backtrace-table"><thead><tr><th>地区</th><th>运营商</th><th>目标</th><th>回程</th></tr></thead><tbody>${rows}</tbody></table>
+      <p class="meta">${esc(localTime(report.sampled_at))}</p></section>`;
+  }
   const routes = ISPS.map((isp) => ({ isp, sample: machine.routes?.[isp.key] })).filter((item) => item.sample);
   if (!routes.length) {
-    return `<section class="route"><h3>回程线路</h3><p class="hint">${esc(routeStatusText(machine.route_status))}</p></section>`;
+    return `<section class="route"><h3>回程</h3><p class="hint">${esc(routeStatusText(machine.route_status))}</p></section>`;
   }
-  return `<section class="route"><h3>回程线路</h3>${routes.map(({ isp, sample }) => `
+  return `<section class="route"><h3>回程</h3>${routes.map(({ isp, sample }) => `
     <p><strong>${isp.name}</strong> ${esc(lineQuality(sample.line_label))} · ${esc(localTime(sample.sampled_at))}</p>
     <details><summary>实测跳点</summary><ol>${(sample.hops || []).map((hop) => `<li>${esc(hopText(hop))}</li>`).join("")}</ol></details>`).join("")}</section>`;
 }
 
+function orderedBacktrace(rows) {
+  const cities = ["北京", "上海", "广州", "成都"];
+  const rank = new Map();
+  cities.forEach((city, cityIndex) => {
+    ISPS.forEach((isp, ispIndex) => rank.set(`${city}:${isp.key}`, cityIndex * 3 + ispIndex));
+  });
+  return rows.slice().sort((a, b) => (rank.get(`${a.city}:${a.isp}`) ?? 99) - (rank.get(`${b.city}:${b.isp}`) ?? 99));
+}
+
 function routeStatusText(status) {
-  if (status === "missing_tool") return "这台 VPS 没有 traceroute，所以还没有回程结果。重新执行安装命令时会尝试安装它。延迟上报不受影响。";
-  if (status === "unsupported") return "traceroute 不支持 TCP 模式（-T），没有改用 ICMP，所以没有跳点。延迟上报不受影响。";
-  if (status === "permission") return "已经找到 traceroute，但它没有权限做 TCP 探测，通常需要 root。没有改用 ICMP，所以没有跳点。延迟上报不受影响。";
-  if (status === "failed") return "traceroute 已运行，但这次没有得到回程跳点。延迟上报不受影响。";
-  if (status === "empty") return "已经做过 TCP traceroute，没有解析到跳点。";
-  return "等待探针第一次线路探测。";
+  if (status === "missing_tool") return "没有 backtrace 程序，所以还没有回程结果。重新执行安装命令会下载官方 v1.0.8。延迟上报不受影响。";
+  if (status === "permission") return "backtrace 没有权限发送 ICMP，通常需要 root 或 cap_net_raw。这不是缺少 traceroute。延迟上报不受影响。";
+  if (status === "unsupported") return "这次回程探测方式不可用。重新执行安装命令后会改用 backtrace。延迟上报不受影响。";
+  if (status === "failed") return "backtrace 已运行，但这次没有得到回程结果。延迟上报不受影响。";
+  if (status === "empty") return "backtrace 已运行，没有解析到北京、上海、广州、成都的三网结果。";
+  return "等待探针第一次回程探测。";
 }
 
 function lineQuality(label) {
@@ -670,6 +687,8 @@ function allPoints(machine) {
 }
 
 function lineSummary(machine) {
+  const rows = machine.backtrace?.rows || [];
+  if (rows.length) return orderedBacktrace(rows).map((row) => `${row.city}${ispName(row.isp)} ${row.result}`).join(" · ");
   const labels = ISPS.map((isp) => machine.routes?.[isp.key]?.line_label).filter(Boolean);
   return labels.length ? labels.join(" / ") : "未知";
 }
