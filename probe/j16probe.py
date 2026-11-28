@@ -8,7 +8,10 @@ VPS egress address, not the panel's.
 
 import argparse
 import json
+import re
+import shutil
 import socket
+import subprocess
 import sys
 import time
 import urllib.error
@@ -25,6 +28,7 @@ def main():
     parser.add_argument("--token", help="This machine's ingest token")
     parser.add_argument("--interval", type=float, default=60, help="Seconds between rounds")
     parser.add_argument("--timeout", type=float, default=5, help="TCP and HTTP timeout in seconds")
+    parser.add_argument("--route-interval", type=float, default=1800, help="Seconds between TCP traceroute rounds")
     parser.add_argument("--once", action="store_true", help="Run one round and exit")
     args = parser.parse_args()
     config = load_config(args)
@@ -32,11 +36,12 @@ def main():
     token = config["token"]
     interval = float(config.get("interval", args.interval))
     timeout = float(config.get("timeout", args.timeout))
+    route_interval = float(config.get("route_interval", args.route_interval))
     if not panel.startswith(("http://", "https://")) or not token:
         raise SystemExit("需要 --panel 和 --token，或写入 config JSON。")
     while True:
         try:
-            run_once(panel, token, timeout)
+            run_once(panel, token, timeout, route_interval)
         except Exception as exc:
             print(f"probe round failed: {exc}", file=sys.stderr)
         if args.once:
@@ -59,10 +64,12 @@ def load_config(args):
         data["interval"] = args.interval
     if "timeout" not in data:
         data["timeout"] = args.timeout
+    if "route_interval" not in data:
+        data["route_interval"] = args.route_interval
     return data
 
 
-def run_once(panel, token, timeout):
+def run_once(panel, token, timeout, route_interval):
     config = request_json(f"{panel}/api/probe/config", token, timeout=timeout)
     targets = config.get("targets") or []
     results = []
@@ -90,6 +97,10 @@ def run_once(panel, token, timeout):
         return
     response = request_json(f"{panel}/api/ingest", token, payload, timeout=max(timeout, 10))
     print(f"ingest accepted={response.get('accepted')}")
+    routes = maybe_routes(targets, timeout, route_interval)
+    if routes:
+        route_response = request_json(f"{panel}/api/ingest", token, {"routes": routes}, timeout=max(timeout, 20))
+        print(f"routes stored={route_response.get('routes')}")
 
 
 def tcp_ping(host, port, timeout):
@@ -106,6 +117,92 @@ def tcp_ping(host, port, timeout):
     except OSError as exc:
         print(f"tcp {resolved}:{port}: {exc}", file=sys.stderr)
         return False, None, resolved
+
+
+_last_route = 0.0
+_route_warned = False
+
+
+def maybe_routes(targets, timeout, route_interval):
+    global _last_route, _route_warned
+    if not targets or route_interval <= 0:
+        return None
+    if time.time() - _last_route < route_interval:
+        return None
+    if not shutil.which("traceroute"):
+        if not _route_warned:
+            print("traceroute 不存在，跳过线路采样。TCP 延迟继续上报。", file=sys.stderr)
+            _route_warned = True
+        return None
+    routes = []
+    for target in targets:
+        hops = tcp_trace(target["host"], int(target.get("port") or 80), timeout)
+        if not hops:
+            continue
+        routes.append({"target_id": target["id"], "hops": hops})
+        print(f"route {target.get('isp')} hops={len(hops)}")
+    _last_route = time.time()
+    return routes or None
+
+
+def tcp_trace(host, port, timeout):
+    command = ["traceroute", "-T", "-p", str(port), "-w", "1", "-q", "1", "-m", "12", host]
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=max(12, timeout * 4),
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"traceroute {host}: {exc}", file=sys.stderr)
+        return []
+    output = completed.stdout or ""
+    lowered = f"{output}\n{completed.stderr or ''}".lower()
+    if "invalid option" in lowered or "unknown option" in lowered:
+        print(f"traceroute 不支持 TCP 模式，跳过 {host}", file=sys.stderr)
+        return []
+    return parse_traceroute(output)
+
+
+def parse_traceroute(text):
+    hops = []
+    for line in text.splitlines():
+        match = re.match(r"^\s*(\d+)\s+(.*)$", line)
+        if not match:
+            continue
+        hop = int(match.group(1))
+        rest = match.group(2).strip()
+        if not rest or set(rest.replace(" ", "")) <= {"*"}:
+            hops.append({"hop": hop})
+            continue
+        asn = None
+        asn_match = re.search(r"\[AS(\d+)\]", rest, re.I)
+        if asn_match:
+            asn = f"AS{asn_match.group(1)}"
+            rest = rest.replace(asn_match.group(0), " ")
+        rtt = None
+        rtt_match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*ms", rest)
+        if rtt_match:
+            rtt = float(rtt_match.group(1))
+        ip_match = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", rest)
+        ip = ip_match.group(1) if ip_match else None
+        name_match = re.match(r"([^\s(]+)", rest.strip())
+        name = None
+        if name_match and name_match.group(1) not in {ip, "*"}:
+            name = name_match.group(1)
+        item = {"hop": hop}
+        if ip:
+            item["ip"] = ip
+        if name:
+            item["name"] = name
+        if asn:
+            item["asn"] = asn
+        if rtt is not None:
+            item["rtt_ms"] = rtt
+        hops.append(item)
+    return hops
 
 
 def fetch_purity(timeout):
