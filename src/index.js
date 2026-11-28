@@ -28,7 +28,10 @@ async function handleApi(request, env, url) {
     if (route === "GET /api/panel") return panel(request, env);
     if (route === "POST /api/admin/machines") return createMachine(request, env);
     if (route === "PUT /api/admin/targets") return replaceTargets(request, env);
+    if (route === "GET /api/probe/config") return probeConfig(request, env);
     if (route === "POST /api/ingest") return ingest(request, env);
+    const machinePath = /^\/api\/admin\/machines\/([0-9a-f-]{36})$/i.exec(url.pathname);
+    if (request.method === "DELETE" && machinePath) return deleteMachine(request, env, machinePath[1]);
     return json({ error: "not_found" }, 404);
   } catch (error) {
     console.error(error);
@@ -60,9 +63,13 @@ async function panel(request, env) {
   const from = new Date(now.getTime() - RETENTION_MS);
   const [machineRows, targetRows, measurementRows] = await Promise.all([
     env.DB.prepare(
-      "SELECT id, name, created_at, last_seen_at FROM machines ORDER BY name, id",
+      `SELECT id, name, created_at, last_seen_at, public_ipv4, check_port,
+              purity_fraud_score, purity_is_residential, purity_is_broadcast,
+              purity_ip, purity_asn, purity_as_organization, purity_reported_at
+       FROM machines
+       ORDER BY name, id`,
     ).all(),
-    env.DB.prepare("SELECT id, isp, label, host, created_at FROM targets").all(),
+    env.DB.prepare("SELECT id, isp, label, host, port, created_at FROM targets").all(),
     env.DB.prepare(
       `SELECT machine_id, isp, bucket_start, total_count, fail_count,
               latency_min_ms, latency_max_ms, latency_sum_ms, probed_ip
@@ -93,14 +100,26 @@ async function panel(request, env) {
     name: machine.name,
     created_at: machine.created_at,
     last_seen_at: machine.last_seen_at,
+    public_ipv4: machine.public_ipv4,
+    check_port: machine.check_port ?? 443,
     offline: isOffline(machine.last_seen_at, now.getTime()),
+    purity: {
+      fraud_score: machine.purity_fraud_score,
+      is_residential: machine.purity_is_residential,
+      is_broadcast: machine.purity_is_broadcast,
+      ip: machine.purity_ip,
+      asn: machine.purity_asn,
+      as_organization: machine.purity_as_organization,
+      reported_at: machine.purity_reported_at,
+    },
     series: seriesByMachine.get(machine.id) ?? emptySeries(),
   }));
 
   const order = new Map(ISPS.map((isp, index) => [isp, index]));
   const targets = targetRows.results
     .slice()
-    .sort((a, b) => order.get(a.isp) - order.get(b.isp));
+    .sort((a, b) => order.get(a.isp) - order.get(b.isp))
+    .map((target) => ({ ...target, port: target.port ?? 80 }));
 
   return json({
     now: now.toISOString(),
@@ -119,18 +138,40 @@ async function createMachine(request, env) {
   if (body.error) return json({ error: body.error }, 400);
   const name = cleanText(body.value?.name, 40);
   if (!name) return json({ error: "invalid_name" }, 400);
+  const publicIpv4 = parsePublicIpv4(body.value?.public_ipv4);
+  if (!publicIpv4) return json({ error: "invalid_ipv4" }, 400);
+  const checkPort = parsePort(body.value?.check_port, 443);
+  if (checkPort == null) return json({ error: "invalid_port" }, 400);
   const id = crypto.randomUUID();
   const token = `j16_${base64url(crypto.getRandomValues(new Uint8Array(32)))}`;
   const createdAt = new Date().toISOString();
   await env.DB.batch([
     env.DB.prepare(
-      "INSERT INTO machines (id, name, created_at, last_seen_at) VALUES (?, ?, ?, NULL)",
-    ).bind(id, name, createdAt),
+      `INSERT INTO machines (
+         id, name, created_at, last_seen_at, public_ipv4, check_port
+       ) VALUES (?, ?, ?, NULL, ?, ?)`,
+    ).bind(id, name, createdAt, publicIpv4, checkPort),
     env.DB.prepare(
       "INSERT INTO ingest_tokens (machine_id, token_hash, created_at) VALUES (?, ?, ?)",
     ).bind(id, await sha256Hex(token), createdAt),
   ]);
-  return json({ id, name, created_at: createdAt, token }, 201);
+  return json(
+    { id, name, created_at: createdAt, public_ipv4: publicIpv4, check_port: checkPort, token },
+    201,
+  );
+}
+
+async function deleteMachine(request, env, id) {
+  const auth = await requirePanel(request, env);
+  if (auth) return auth;
+  const existing = await env.DB.prepare("SELECT id FROM machines WHERE id = ?").bind(id).first();
+  if (!existing) return json({ error: "not_found" }, 404);
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM measurements WHERE machine_id = ?").bind(id),
+    env.DB.prepare("DELETE FROM ingest_tokens WHERE machine_id = ?").bind(id),
+    env.DB.prepare("DELETE FROM machines WHERE id = ?").bind(id),
+  ]);
+  return json({ ok: true });
 }
 
 async function replaceTargets(request, env) {
@@ -153,9 +194,10 @@ async function replaceTargets(request, env) {
     const currentId = byIsp.get(target.isp);
     if (currentId) {
       statements.push(
-        env.DB.prepare("UPDATE targets SET label = ?, host = ? WHERE id = ?").bind(
+        env.DB.prepare("UPDATE targets SET label = ?, host = ?, port = ? WHERE id = ?").bind(
           target.label,
           target.host,
+          target.port,
           currentId,
         ),
       );
@@ -164,8 +206,8 @@ async function replaceTargets(request, env) {
       const id = crypto.randomUUID();
       statements.push(
         env.DB.prepare(
-          "INSERT INTO targets (id, isp, label, host, created_at) VALUES (?, ?, ?, ?, ?)",
-        ).bind(id, target.isp, target.label, target.host, now),
+          "INSERT INTO targets (id, isp, label, host, port, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ).bind(id, target.isp, target.label, target.host, target.port, now),
       );
       saved.push({ id, ...target, created_at: now });
     }
@@ -180,67 +222,128 @@ async function replaceTargets(request, env) {
   return json({ targets: saved });
 }
 
+async function probeConfig(request, env) {
+  const machineId = await machineIdFromToken(request, env);
+  if (!machineId) return json({ error: "unauthorized" }, 401);
+  const targets = await env.DB.prepare(
+    "SELECT id, isp, label, host, port FROM targets",
+  ).all();
+  const order = new Map(ISPS.map((isp, index) => [isp, index]));
+  return json({
+    machine_id: machineId,
+    method: "tcp",
+    targets: targets.results
+      .slice()
+      .sort((a, b) => order.get(a.isp) - order.get(b.isp))
+      .map((target) => ({ ...target, port: target.port ?? 80 })),
+  });
+}
+
 async function ingest(request, env) {
+  const machineId = await machineIdFromToken(request, env);
+  if (!machineId) return json({ error: "unauthorized" }, 401);
+
+  const body = await readJson(request);
+  if (body.error) return json({ error: body.error }, 400);
+  const purity = parsePurity(body.value?.purity);
+  if (purity.error) return json({ error: purity.error }, 400);
+  const hasResults = Array.isArray(body.value?.results) && body.value.results.length > 0;
+  if (!hasResults && !purity.purity) return json({ error: "invalid_results" }, 400);
+
+  const statements = [];
+  let bucket = null;
+  let accepted = 0;
+  if (hasResults) {
+    const targetRows = await env.DB.prepare("SELECT id, isp, host, port FROM targets").all();
+    const targetsById = new Map(targetRows.results.map((row) => [row.id, row]));
+    const parsed = parseResults(body.value, targetsById);
+    if (parsed.error) return json({ error: parsed.error }, 400);
+    bucket = bucketStart(parsed.at);
+    accepted = parsed.results.length;
+    statements.push(
+      ...parsed.results.map((result) =>
+        env.DB.prepare(
+          `INSERT INTO measurements (
+             machine_id, target_id, isp, bucket_start,
+             total_count, fail_count, latency_min_ms, latency_max_ms, latency_sum_ms, probed_ip
+           ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+           ON CONFLICT (machine_id, target_id, bucket_start) DO UPDATE SET
+             total_count = total_count + 1,
+             fail_count = fail_count + excluded.fail_count,
+             latency_min_ms = CASE
+               WHEN excluded.latency_min_ms IS NULL THEN measurements.latency_min_ms
+               WHEN measurements.latency_min_ms IS NULL THEN excluded.latency_min_ms
+               WHEN excluded.latency_min_ms < measurements.latency_min_ms THEN excluded.latency_min_ms
+               ELSE measurements.latency_min_ms
+             END,
+             latency_max_ms = CASE
+               WHEN excluded.latency_max_ms IS NULL THEN measurements.latency_max_ms
+               WHEN measurements.latency_max_ms IS NULL THEN excluded.latency_max_ms
+               WHEN excluded.latency_max_ms > measurements.latency_max_ms THEN excluded.latency_max_ms
+               ELSE measurements.latency_max_ms
+             END,
+             latency_sum_ms = COALESCE(measurements.latency_sum_ms, 0) + COALESCE(excluded.latency_sum_ms, 0),
+             probed_ip = COALESCE(excluded.probed_ip, measurements.probed_ip)`,
+        ).bind(
+          machineId,
+          result.target.id,
+          result.target.isp,
+          bucket,
+          result.ok ? 0 : 1,
+          result.latency,
+          result.latency,
+          result.latency,
+          result.probed,
+        ),
+      ),
+    );
+  }
+
+  const seenAt = new Date().toISOString();
+  if (purity.purity) {
+    const report = purity.purity;
+    statements.push(
+      env.DB.prepare(
+        `UPDATE machines SET
+           last_seen_at = ?,
+           purity_fraud_score = ?,
+           purity_is_residential = ?,
+           purity_is_broadcast = ?,
+           purity_ip = ?,
+           purity_asn = ?,
+           purity_as_organization = ?,
+           purity_reported_at = ?
+         WHERE id = ?`,
+      ).bind(
+        seenAt,
+        report.fraud,
+        flagToInt(report.residential),
+        flagToInt(report.broadcast),
+        report.ip,
+        report.asn,
+        report.org,
+        seenAt,
+        machineId,
+      ),
+    );
+  } else {
+    statements.push(
+      env.DB.prepare("UPDATE machines SET last_seen_at = ? WHERE id = ?").bind(seenAt, machineId),
+    );
+  }
+  await env.DB.batch(statements);
+  return json({ ok: true, accepted, bucket_start: bucket, method: "tcp" });
+}
+
+async function machineIdFromToken(request, env) {
   const token = bearerToken(request);
-  if (!token) return json({ error: "unauthorized" }, 401);
+  if (!token) return null;
   const machine = await env.DB.prepare(
     "SELECT machine_id FROM ingest_tokens WHERE token_hash = ?",
   )
     .bind(await sha256Hex(token))
     .first();
-  if (!machine) return json({ error: "unauthorized" }, 401);
-
-  const body = await readJson(request);
-  if (body.error) return json({ error: body.error }, 400);
-  const targetRows = await env.DB.prepare("SELECT id, isp FROM targets").all();
-  const targetsById = new Map(targetRows.results.map((row) => [row.id, row]));
-  const parsed = parseResults(body.value, targetsById);
-  if (parsed.error) return json({ error: parsed.error }, 400);
-
-  const bucket = bucketStart(parsed.at);
-  const statements = parsed.results.map((result) =>
-    env.DB.prepare(
-      `INSERT INTO measurements (
-         machine_id, target_id, isp, bucket_start,
-         total_count, fail_count, latency_min_ms, latency_max_ms, latency_sum_ms, probed_ip
-       ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
-       ON CONFLICT (machine_id, target_id, bucket_start) DO UPDATE SET
-         total_count = total_count + 1,
-         fail_count = fail_count + excluded.fail_count,
-         latency_min_ms = CASE
-           WHEN excluded.latency_min_ms IS NULL THEN measurements.latency_min_ms
-           WHEN measurements.latency_min_ms IS NULL THEN excluded.latency_min_ms
-           WHEN excluded.latency_min_ms < measurements.latency_min_ms THEN excluded.latency_min_ms
-           ELSE measurements.latency_min_ms
-         END,
-         latency_max_ms = CASE
-           WHEN excluded.latency_max_ms IS NULL THEN measurements.latency_max_ms
-           WHEN measurements.latency_max_ms IS NULL THEN excluded.latency_max_ms
-           WHEN excluded.latency_max_ms > measurements.latency_max_ms THEN excluded.latency_max_ms
-           ELSE measurements.latency_max_ms
-         END,
-         latency_sum_ms = COALESCE(measurements.latency_sum_ms, 0) + COALESCE(excluded.latency_sum_ms, 0),
-         probed_ip = COALESCE(excluded.probed_ip, measurements.probed_ip)`,
-    ).bind(
-      machine.machine_id,
-      result.target.id,
-      result.target.isp,
-      bucket,
-      result.ok ? 0 : 1,
-      result.latency,
-      result.latency,
-      result.latency,
-      result.probed,
-    ),
-  );
-  statements.push(
-    env.DB.prepare("UPDATE machines SET last_seen_at = ? WHERE id = ?").bind(
-      new Date().toISOString(),
-      machine.machine_id,
-    ),
-  );
-  await env.DB.batch(statements);
-  return json({ ok: true, accepted: parsed.results.length, bucket_start: bucket });
+  return machine?.machine_id ?? null;
 }
 
 async function purgeOldMeasurements(env) {
@@ -307,12 +410,112 @@ function parseTargets(value) {
     if (!item || typeof item !== "object") return { error: "invalid_targets" };
     if (!ISPS.includes(item.isp) || seen.has(item.isp)) return { error: "invalid_targets" };
     const label = cleanText(item.label, 40);
-    const host = cleanHost(item.host);
-    if (!label || !host) return { error: "invalid_targets" };
+    const endpoint = parseTargetEndpoint(item);
+    if (!label || endpoint.error) return { error: "invalid_targets" };
     seen.add(item.isp);
-    targets.push({ isp: item.isp, label, host });
+    targets.push({ isp: item.isp, label, host: endpoint.host, port: endpoint.port });
   }
   return { targets };
+}
+
+function parseTargetEndpoint(item) {
+  if (!item || typeof item.host !== "string") return { error: "invalid_targets" };
+  let host = item.host.trim();
+  let port = item.port == null || item.port === "" ? null : item.port;
+  const colon = host.lastIndexOf(":");
+  if (colon > 0 && host.indexOf(":") === colon && /^\d{1,5}$/.test(host.slice(colon + 1))) {
+    const embedded = Number(host.slice(colon + 1));
+    host = host.slice(0, colon);
+    if (port == null) port = embedded;
+    else if (Number(port) !== embedded) return { error: "invalid_targets" };
+  }
+  if (port == null) port = 80;
+  if (typeof port === "string" && /^\d+$/.test(port)) port = Number(port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return { error: "invalid_targets" };
+  const cleaned = cleanHost(host);
+  if (!cleaned) return { error: "invalid_targets" };
+  return { host: cleaned, port };
+}
+
+function parsePurity(value) {
+  if (value == null) return { purity: null };
+  if (typeof value !== "object" || Array.isArray(value)) return { error: "invalid_purity" };
+  const scoreRaw = value.fraud_score ?? value.fraudScore;
+  let fraud = null;
+  if (scoreRaw != null) {
+    if (typeof scoreRaw !== "number" || !Number.isFinite(scoreRaw) || scoreRaw < 0 || scoreRaw > 100) {
+      return { error: "invalid_purity" };
+    }
+    fraud = scoreRaw;
+  }
+  const residential = boolish(value.is_residential ?? value.isResidential);
+  const broadcast = boolish(value.is_broadcast ?? value.isBroadcast);
+  if (residential.error || broadcast.error) return { error: "invalid_purity" };
+  let ip = null;
+  if (value.ip != null && value.ip !== "") {
+    if (typeof value.ip !== "string" || !isIp(value.ip.trim())) return { error: "invalid_purity" };
+    ip = value.ip.trim();
+  }
+  let asn = null;
+  if (value.asn != null && value.asn !== "") {
+    asn = String(value.asn).trim();
+    if (!asn || asn.length > 40) return { error: "invalid_purity" };
+  }
+  const orgRaw = value.as_organization ?? value.asOrganization;
+  let org = null;
+  if (orgRaw != null && orgRaw !== "") {
+    if (typeof orgRaw !== "string") return { error: "invalid_purity" };
+    org = orgRaw.trim();
+    if ([...org].length > 120) return { error: "invalid_purity" };
+  }
+  if (
+    fraud == null &&
+    residential.value == null &&
+    broadcast.value == null &&
+    !ip &&
+    !asn &&
+    !org
+  ) {
+    return { purity: null };
+  }
+  return {
+    purity: { fraud, residential: residential.value, broadcast: broadcast.value, ip, asn, org },
+  };
+}
+
+function boolish(value) {
+  if (value == null) return { value: null };
+  if (typeof value === "boolean") return { value };
+  if (value === 0 || value === 1) return { value: Boolean(value) };
+  return { error: "invalid_purity" };
+}
+
+function flagToInt(value) {
+  if (value == null) return null;
+  return value ? 1 : 0;
+}
+
+function parsePublicIpv4(value) {
+  if (typeof value !== "string" || !isIpv4(value.trim())) return null;
+  const ip = value.trim();
+  return isPublicIpv4(ip) ? ip : null;
+}
+
+function isPublicIpv4(ip) {
+  const [a, b] = ip.split(".").map(Number);
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 168) return false;
+  if (a === 169 && b === 254) return false;
+  return true;
+}
+
+function parsePort(value, fallback) {
+  if (value == null || value === "") return fallback;
+  const port = typeof value === "number" ? value : typeof value === "string" && /^\d+$/.test(value) ? Number(value) : NaN;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return port;
 }
 
 function parseResults(value, targetsById) {
@@ -337,6 +540,7 @@ function parseResults(value, targetsById) {
     const target = targetsById.get(item.target_id);
     if (!target) return { error: "target_not_found" };
     if (seen.has(target.id)) return { error: "invalid_results" };
+    if (item.method != null && item.method !== "tcp") return { error: "invalid_results" };
     if (typeof item.ok !== "boolean") return { error: "invalid_results" };
     let latency = null;
     if (item.ok) {
