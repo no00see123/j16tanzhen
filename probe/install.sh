@@ -53,12 +53,42 @@ with open(path, "w", encoding="utf-8") as handle:
 os.chmod(path, 0o600)
 PY
 
-if [[ -f "$DIR/probe.pid" ]] && kill -0 "$(cat "$DIR/probe.pid")" 2>/dev/null; then
-  echo "探针已在运行，pid $(cat "$DIR/probe.pid")"
-  exit 0
-fi
+stop_old_probe() {
+  local pidfile="$DIR/probe.pid"
+  [[ -f "$pidfile" ]] || return 0
+  local old_pid
+  old_pid="$(tr -d '[:space:]' < "$pidfile" || true)"
+  if [[ ! "$old_pid" =~ ^[0-9]+$ ]]; then
+    rm -f "$pidfile"
+    return 0
+  fi
+  if ! kill -0 "$old_pid" 2>/dev/null; then
+    rm -f "$pidfile"
+    return 0
+  fi
+  local args
+  args="$(ps -p "$old_pid" -o args= 2>/dev/null || true)"
+  if [[ "$args" != *j16probe.py* ]]; then
+    echo "pid $old_pid 不是 j16 探针，未结束该进程。" >&2
+    rm -f "$pidfile"
+    return 0
+  fi
+  kill "$old_pid" 2>/dev/null || true
+  local _
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$old_pid" 2>/dev/null || break
+    sleep 0.2
+  done
+  if kill -0 "$old_pid" 2>/dev/null; then
+    kill -9 "$old_pid" 2>/dev/null || true
+  fi
+  rm -f "$pidfile"
+  echo "已停止旧探针 pid $old_pid"
+}
+
+stop_old_probe
 
 nohup python3 "$DIR/j16probe.py" --config "$DIR/config.json" >>"$DIR/probe.log" 2>&1 &
 echo $! >"$DIR/probe.pid"
-echo "探针已在后台运行。日志: $DIR/probe.log"
-echo "停止: kill \$(cat $DIR/probe.pid)"
+echo "探针已用当前代码在后台运行。日志: $DIR/probe.log"
+echo "再次执行安装命令会停掉旧进程并启动新代码。"
