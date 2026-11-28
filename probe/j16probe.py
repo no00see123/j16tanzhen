@@ -26,7 +26,7 @@ def main():
     parser.add_argument("--config", help="JSON file with panel, token, interval, timeout")
     parser.add_argument("--panel", help="Panel origin, for example https://example.workers.dev")
     parser.add_argument("--token", help="This machine's ingest token")
-    parser.add_argument("--interval", type=float, default=60, help="Seconds between rounds")
+    parser.add_argument("--interval", type=float, default=10, help="Seconds between rounds; minimum 10")
     parser.add_argument("--timeout", type=float, default=5, help="TCP and HTTP timeout in seconds")
     parser.add_argument("--route-interval", type=float, default=1800, help="Seconds between TCP traceroute rounds")
     parser.add_argument("--once", action="store_true", help="Run one round and exit")
@@ -34,19 +34,21 @@ def main():
     config = load_config(args)
     panel = config["panel"].rstrip("/")
     token = config["token"]
-    interval = float(config.get("interval", args.interval))
     timeout = float(config.get("timeout", args.timeout))
     route_interval = float(config.get("route_interval", args.route_interval))
     if not panel.startswith(("http://", "https://")) or not token:
         raise SystemExit("需要 --panel 和 --token，或写入 config JSON。")
+    next_route = 0.0
     while True:
+        interval = probe_interval(read_interval(args))
         try:
-            run_once(panel, token, timeout, route_interval)
+            paused, next_route = run_once(panel, token, timeout, route_interval, next_route)
         except Exception as exc:
             print(f"probe round failed: {exc}", file=sys.stderr)
+            paused = False
         if args.once:
             return
-        time.sleep(max(5, interval))
+        time.sleep(60 if paused else interval)
 
 
 def load_config(args):
@@ -69,8 +71,30 @@ def load_config(args):
     return data
 
 
-def run_once(panel, token, timeout, route_interval):
+def read_interval(args):
+    if args.config:
+        try:
+            with open(args.config, encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            if isinstance(loaded, dict) and loaded.get("interval") is not None:
+                return float(loaded["interval"])
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            pass
+    return float(args.interval)
+
+
+def probe_interval(value):
+    if value < 10:
+        print("间隔小于 10 秒会很快用完 Cloudflare Workers 免费额度，已改用 10 秒。", file=sys.stderr)
+        return 10
+    return value
+
+
+def run_once(panel, token, timeout, route_interval, next_route):
     config = request_json(f"{panel}/api/probe/config", token, timeout=timeout)
+    if config.get("paused"):
+        print("probe paused")
+        return True, next_route
     targets = config.get("targets") or []
     results = []
     for target in targets:
@@ -92,15 +116,20 @@ def run_once(panel, token, timeout, route_interval):
         print(f"ippure fraudScore={purity.get('fraudScore')} ip={purity.get('ip')}")
     else:
         print("ippure unavailable; latency report continues", file=sys.stderr)
-    if not payload:
+    if payload:
+        response = request_json(f"{panel}/api/ingest", token, payload, timeout=max(timeout, 10))
+        print(f"ingest accepted={response.get('accepted')}")
+    else:
         print("nothing to report", file=sys.stderr)
-        return
-    response = request_json(f"{panel}/api/ingest", token, payload, timeout=max(timeout, 10))
-    print(f"ingest accepted={response.get('accepted')}")
-    routes = maybe_routes(targets, timeout, route_interval)
-    if routes:
-        route_response = request_json(f"{panel}/api/ingest", token, {"routes": routes}, timeout=max(timeout, 20))
-        print(f"routes stored={route_response.get('routes')}")
+    if route_interval > 0 and time.time() >= next_route:
+        status, routes = collect_routes(targets, timeout)
+        body = {"route_status": status}
+        if routes:
+            body["routes"] = routes
+        route_response = request_json(f"{panel}/api/ingest", token, body, timeout=max(timeout, 20))
+        print(f"route status={status} stored={route_response.get('routes')}")
+        next_route = time.time() + max(60, route_interval)
+    return False, next_route
 
 
 def tcp_ping(host, port, timeout):
@@ -123,26 +152,31 @@ _last_route = 0.0
 _route_warned = False
 
 
-def maybe_routes(targets, timeout, route_interval):
-    global _last_route, _route_warned
-    if not targets or route_interval <= 0:
-        return None
-    if time.time() - _last_route < route_interval:
-        return None
+def collect_routes(targets, timeout):
+    global _route_warned
+    if not targets:
+        return "empty", []
     if not shutil.which("traceroute"):
         if not _route_warned:
-            print("traceroute 不存在，跳过线路采样。TCP 延迟继续上报。", file=sys.stderr)
+            print("traceroute 不存在。TCP 延迟继续上报。可另行安装 traceroute。", file=sys.stderr)
             _route_warned = True
-        return None
+        return "missing_tool", []
     routes = []
+    unsupported = False
     for target in targets:
-        hops = tcp_trace(target["host"], int(target.get("port") or 80), timeout)
+        hops, mode = tcp_trace(target["host"], int(target.get("port") or 80), timeout)
+        if mode == "unsupported":
+            unsupported = True
+            continue
         if not hops:
             continue
         routes.append({"target_id": target["id"], "hops": hops})
         print(f"route {target.get('isp')} hops={len(hops)}")
-    _last_route = time.time()
-    return routes or None
+    if unsupported and not routes:
+        return "unsupported", []
+    if not routes:
+        return "empty", []
+    return "ok", routes
 
 
 def tcp_trace(host, port, timeout):
@@ -157,13 +191,13 @@ def tcp_trace(host, port, timeout):
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"traceroute {host}: {exc}", file=sys.stderr)
-        return []
+        return [], "failed"
     output = completed.stdout or ""
     lowered = f"{output}\n{completed.stderr or ''}".lower()
     if "invalid option" in lowered or "unknown option" in lowered:
         print(f"traceroute 不支持 TCP 模式，跳过 {host}", file=sys.stderr)
-        return []
-    return parse_traceroute(output)
+        return [], "unsupported"
+    return parse_traceroute(output), "ok"
 
 
 def parse_traceroute(text):
@@ -215,14 +249,27 @@ def fetch_purity(timeout):
         return None
     if not isinstance(data, dict):
         return None
-    return {
-        "ip": data.get("ip"),
-        "fraudScore": data.get("fraudScore"),
-        "isResidential": data.get("isResidential"),
-        "isBroadcast": data.get("isBroadcast"),
-        "asn": data.get("asn"),
-        "asOrganization": data.get("asOrganization"),
-    }
+    kept = {}
+    for key in (
+        "ip",
+        "asn",
+        "asOrganization",
+        "country",
+        "countryCode",
+        "region",
+        "regionCode",
+        "city",
+        "timezone",
+        "longitude",
+        "latitude",
+        "postalCode",
+        "fraudScore",
+        "isResidential",
+        "isBroadcast",
+    ):
+        if data.get(key) is not None:
+            kept[key] = data[key]
+    return kept or None
 
 
 def request_json(url, token, payload=None, timeout=10):

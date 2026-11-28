@@ -4,7 +4,7 @@ set -euo pipefail
 
 PANEL=""
 TOKEN=""
-INTERVAL="60"
+INTERVAL="10"
 PROBE_URL="${J16_PROBE_URL:-https://raw.githubusercontent.com/no00see123/j16tanzhen/main/probe/j16probe.py}"
 DIR="${J16_PROBE_DIR:-${HOME}/.j16tanzhen}"
 
@@ -26,8 +26,8 @@ if ! command -v python3 >/dev/null 2>&1; then
   echo "需要 Python 3，探针不再安装其他依赖。" >&2
   exit 1
 fi
-if ! [[ "$INTERVAL" =~ ^[0-9]+$ ]]; then
-  echo "interval 需要是秒数。" >&2
+if ! [[ "$INTERVAL" =~ ^[0-9]+$ ]] || [[ "$INTERVAL" -lt 10 ]]; then
+  echo "interval 至少 10 秒。5 秒左右、机器一多就会用完 Workers 免费的每天 10 万次请求。" >&2
   exit 1
 fi
 

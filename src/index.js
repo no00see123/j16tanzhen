@@ -33,6 +33,8 @@ async function handleApi(request, env, url) {
     if (route === "POST /api/ingest") return ingest(request, env);
     const machinePath = /^\/api\/admin\/machines\/([0-9a-f-]{36})$/i.exec(url.pathname);
     if (request.method === "DELETE" && machinePath) return deleteMachine(request, env, machinePath[1]);
+    const probePath = /^\/api\/admin\/machines\/([0-9a-f-]{36})\/probe$/i.exec(url.pathname);
+    if (request.method === "POST" && probePath) return setProbePaused(request, env, probePath[1]);
     return json({ error: "not_found" }, 404);
   } catch (error) {
     console.error(error);
@@ -65,6 +67,7 @@ async function panel(request, env) {
   const [machineRows, targetRows, measurementRows, routeRows] = await Promise.all([
     env.DB.prepare(
       `SELECT id, name, created_at, last_seen_at, public_ipv4, check_port, role,
+              probe_paused, route_status, purity_json,
               purity_fraud_score, purity_is_residential, purity_is_broadcast,
               purity_ip, purity_asn, purity_as_organization, purity_reported_at
        FROM machines
@@ -136,6 +139,8 @@ async function panel(request, env) {
     last_seen_at: machine.last_seen_at,
     public_ipv4: machine.public_ipv4,
     check_port: machine.check_port ?? 443,
+    probe_paused: machine.probe_paused === 1,
+    route_status: machine.route_status,
     offline: isOffline(machine.last_seen_at, now.getTime()),
     routes: routesByMachine.get(machine.id) ?? {},
     purity: {
@@ -146,6 +151,7 @@ async function panel(request, env) {
       asn: machine.purity_asn,
       as_organization: machine.purity_as_organization,
       reported_at: machine.purity_reported_at,
+      detail: parseJsonObject(machine.purity_json),
     },
     series: seriesByMachine.get(machine.id) ?? emptySeries(),
   }));
@@ -212,6 +218,20 @@ async function deleteMachine(request, env, id) {
   return json({ ok: true });
 }
 
+async function setProbePaused(request, env, id) {
+  const auth = await requirePanel(request, env);
+  if (auth) return auth;
+  const body = await readJson(request);
+  if (body.error) return json({ error: body.error }, 400);
+  if (typeof body.value?.paused !== "boolean") return json({ error: "invalid_pause" }, 400);
+  const existing = await env.DB.prepare("SELECT id FROM machines WHERE id = ?").bind(id).first();
+  if (!existing) return json({ error: "not_found" }, 404);
+  await env.DB.prepare("UPDATE machines SET probe_paused = ? WHERE id = ?")
+    .bind(body.value.paused ? 1 : 0, id)
+    .run();
+  return json({ ok: true, paused: body.value.paused });
+}
+
 async function replaceTargets(request, env) {
   const auth = await requirePanel(request, env);
   if (auth) return auth;
@@ -263,12 +283,14 @@ async function replaceTargets(request, env) {
 async function probeConfig(request, env) {
   const machineId = await machineIdFromToken(request, env);
   if (!machineId) return json({ error: "unauthorized" }, 401);
-  const targets = await env.DB.prepare(
-    "SELECT id, isp, label, host, port FROM targets",
-  ).all();
+  const [targets, machine] = await Promise.all([
+    env.DB.prepare("SELECT id, isp, label, host, port FROM targets").all(),
+    env.DB.prepare("SELECT probe_paused FROM machines WHERE id = ?").bind(machineId).first(),
+  ]);
   const order = new Map(ISPS.map((isp, index) => [isp, index]));
   return json({
     machine_id: machineId,
+    paused: machine?.probe_paused === 1,
     method: "tcp",
     targets: targets.results
       .slice()
@@ -287,7 +309,11 @@ async function ingest(request, env) {
   if (purity.error) return json({ error: purity.error }, 400);
   const hasResults = Array.isArray(body.value?.results) && body.value.results.length > 0;
   const hasRouteInput = Array.isArray(body.value?.routes) && body.value.routes.length > 0;
-  if (!hasResults && !purity.purity && !hasRouteInput) return json({ error: "invalid_results" }, 400);
+  const routeStatus = normalizeRouteStatus(body.value?.route_status);
+  if (routeStatus?.error) return json({ error: "invalid_route" }, 400);
+  if (!hasResults && !purity.purity && !hasRouteInput && !routeStatus) {
+    return json({ error: "invalid_results" }, 400);
+  }
 
   const statements = [];
   let bucket = null;
@@ -376,7 +402,8 @@ async function ingest(request, env) {
            purity_ip = ?,
            purity_asn = ?,
            purity_as_organization = ?,
-           purity_reported_at = ?
+           purity_reported_at = ?,
+           purity_json = ?
          WHERE id = ?`,
       ).bind(
         seenAt,
@@ -387,12 +414,23 @@ async function ingest(request, env) {
         report.asn,
         report.org,
         seenAt,
+        report.snapshot ? JSON.stringify(report.snapshot) : null,
         machineId,
       ),
     );
   } else {
     statements.push(
       env.DB.prepare("UPDATE machines SET last_seen_at = ? WHERE id = ?").bind(seenAt, machineId),
+    );
+  }
+  const storedRouteStatus = routes.routes.length > 0 ? "ok" : routeStatus;
+  if (storedRouteStatus) {
+    statements.push(
+      env.DB.prepare("UPDATE machines SET route_status = ?, last_seen_at = ? WHERE id = ?").bind(
+        storedRouteStatus,
+        seenAt,
+        machineId,
+      ),
     );
   }
   if (statements.length === 0) return json({ error: "invalid_results" }, 400);
@@ -606,19 +644,75 @@ function parsePurity(value) {
     org = orgRaw.trim();
     if ([...org].length > 120) return { error: "invalid_purity" };
   }
+  const snapshot = officialPuritySnapshot(value);
   if (
     fraud == null &&
     residential.value == null &&
     broadcast.value == null &&
     !ip &&
     !asn &&
-    !org
+    !org &&
+    !snapshot
   ) {
     return { purity: null };
   }
   return {
-    purity: { fraud, residential: residential.value, broadcast: broadcast.value, ip, asn, org },
+    purity: {
+      fraud,
+      residential: residential.value,
+      broadcast: broadcast.value,
+      ip,
+      asn,
+      org,
+      snapshot,
+    },
   };
+}
+
+function officialPuritySnapshot(value) {
+  const fields = [
+    ["ip", "ip"],
+    ["asn", "asn"],
+    ["asOrganization", "as_organization"],
+    ["country", "country"],
+    ["countryCode", "country_code"],
+    ["region", "region"],
+    ["regionCode", "region_code"],
+    ["city", "city"],
+    ["timezone", "timezone"],
+    ["longitude", "longitude"],
+    ["latitude", "latitude"],
+    ["postalCode", "postal_code"],
+    ["fraudScore", "fraud_score"],
+    ["isResidential", "is_residential"],
+    ["isBroadcast", "is_broadcast"],
+  ];
+  const snapshot = {};
+  for (const [camel, snake] of fields) {
+    const raw = value[camel] ?? value[snake];
+    if (raw == null || raw === "") continue;
+    if (typeof raw === "string" && raw.length > 160) continue;
+    if (typeof raw === "number" && !Number.isFinite(raw)) continue;
+    if (typeof raw !== "string" && typeof raw !== "number" && typeof raw !== "boolean") continue;
+    snapshot[camel] = raw;
+  }
+  return Object.keys(snapshot).length ? snapshot : null;
+}
+
+function normalizeRouteStatus(value) {
+  if (value == null || value === "") return null;
+  if (value === "missing_tool" || value === "unsupported" || value === "empty" || value === "ok") return value;
+  return { error: true };
+}
+
+function parseJsonObject(value) {
+  if (!value || typeof value !== "string") return null;
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 function boolish(value) {

@@ -6,51 +6,68 @@
   ];
   const SGT = 8 * 60 * 60 * 1000;
   const views = new Map();
+  const PLOT_H = 220;
+  const RULER_H = 44;
 
   function mount(host, machine, data) {
-    const fullFrom = Date.parse(data.from);
-    const fullTo = Date.parse(data.now);
+    const retentionFrom = Date.parse(data.from);
+    const retentionTo = Date.parse(data.now);
+    const span = sampleBounds(machine, retentionFrom, retentionTo, data.bucket_seconds * 1000);
     const saved = views.get(machine.id);
-    let viewFrom = saved?.from ?? fullFrom;
-    let viewTo = saved?.to ?? fullTo;
-    if (!(viewTo > viewFrom)) {
-      viewFrom = fullFrom;
-      viewTo = fullTo;
+    let viewFrom = span.from;
+    let viewTo = span.to;
+    if (saved && !saved.follows) {
+      viewFrom = clamp(saved.from, span.from, span.to);
+      viewTo = clamp(saved.to, span.from, span.to);
+      if (viewTo - viewFrom < data.bucket_seconds * 1000 * 2) {
+        viewFrom = span.from;
+        viewTo = span.to;
+      }
     }
-    viewFrom = Math.max(fullFrom, Math.min(viewFrom, fullTo));
-    viewTo = Math.max(viewFrom + 1, Math.min(viewTo, fullTo));
     const canvas = document.createElement("canvas");
     canvas.className = "stock-chart";
     const summary = document.createElement("p");
     summary.className = "lane-summary";
     host.replaceChildren(summary, canvas);
-    const state = { machine, data, fullFrom, fullTo, viewFrom, viewTo, drag: null };
+    const state = {
+      machine,
+      data,
+      fullFrom: span.from,
+      fullTo: span.to,
+      viewFrom,
+      viewTo,
+      drag: null,
+      follows: !saved || saved.follows,
+    };
 
     function persist() {
-      views.set(machine.id, { from: state.viewFrom, to: state.viewTo });
+      views.set(machine.id, { from: state.viewFrom, to: state.viewTo, follows: state.follows });
     }
     function render() {
       paint(canvas, state);
     }
 
     canvas.addEventListener("wheel", (event) => {
+      if (span.empty) return;
       event.preventDefault();
       const rect = canvas.getBoundingClientRect();
       const layout = layoutOf(canvas);
       const plotW = layout.width - layout.padL - layout.padR;
       const ratio = clamp((event.clientX - rect.left - layout.padL) / plotW, 0, 1);
-      const span = state.viewTo - state.viewFrom;
-      const center = state.viewFrom + span * ratio;
-      const minSpan = data.bucket_seconds * 1000 * 4;
+      const width = state.viewTo - state.viewFrom;
+      const center = state.viewFrom + width * ratio;
+      const minSpan = data.bucket_seconds * 1000 * 3;
       const maxSpan = state.fullTo - state.fullFrom;
-      const next = clamp(span * (event.deltaY > 0 ? 1.18 : 1 / 1.18), minSpan, maxSpan);
+      const next = clamp(width * (event.deltaY > 0 ? 1.18 : 1 / 1.18), minSpan, maxSpan);
       state.viewFrom = clamp(center - next * ratio, state.fullFrom, state.fullTo - next);
       state.viewTo = state.viewFrom + next;
+      state.follows = false;
       persist();
       render();
     }, { passive: false });
 
     canvas.addEventListener("pointerdown", (event) => {
+      if (span.empty) return;
       const layout = layoutOf(canvas);
       canvas.setPointerCapture(event.pointerId);
       const edge = event.offsetY >= layout.rulerTop ? brushHit(layout, state, event.offsetX) : "pan";
@@ -68,10 +85,11 @@
       const plotW = layout.width - layout.padL - layout.padR;
       const full = state.fullTo - state.fullFrom;
       const dx = event.offsetX - state.drag.x;
-      const minSpan = data.bucket_seconds * 1000 * 4;
+      const minSpan = data.bucket_seconds * 1000 * 3;
+      state.follows = false;
       if (state.drag.kind === "pan" || state.drag.kind === "brush") {
         const base = state.drag.to - state.drag.from;
-        const shift = dx / plotW * (state.drag.kind === "pan" ? -base : full);
+        const shift = (dx / plotW) * (state.drag.kind === "pan" ? -base : full);
         let from = state.drag.from + shift;
         let to = state.drag.to + shift;
         if (from < state.fullFrom) {
@@ -104,6 +122,7 @@
     canvas.addEventListener("dblclick", () => {
       state.viewFrom = state.fullFrom;
       state.viewTo = state.fullTo;
+      state.follows = true;
       persist();
       render();
     });
@@ -113,9 +132,7 @@
   function paint(canvas, state) {
     const dpr = window.devicePixelRatio || 1;
     const width = Math.max(320, canvas.clientWidth || canvas.parentElement.clientWidth || 720);
-    const laneH = 108;
-    const rulerH = 46;
-    const height = laneH * 3 + rulerH;
+    const height = PLOT_H + RULER_H;
     canvas.style.height = `${height}px`;
     canvas.width = Math.round(width * dpr);
     canvas.height = Math.round(height * dpr);
@@ -123,116 +140,126 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
     ctx.font = "12px Segoe UI, PingFang SC, Noto Sans SC, Microsoft YaHei, sans-serif";
-    const layout = { width, height, padL: 58, padR: 12, laneH, rulerH, rulerTop: laneH * 3 };
-    const captions = [];
-    ISPS.forEach((isp, index) => captions.push(drawLane(ctx, layout, state, isp, index * laneH)));
-    drawRuler(ctx, layout, state);
-    const summary = canvas.parentElement.querySelector(".lane-summary");
-    if (summary) summary.textContent = captions.filter(Boolean).join(" · ");
-  }
-
-  function drawLane(ctx, layout, state, isp, top) {
-    const plotTop = top + 22;
-    const plotBottom = top + layout.laneH - 16;
-    const points = (state.machine.series[isp.key] || []).filter((point) => {
-      const t = Date.parse(point.t);
-      return t >= state.viewFrom && t <= state.viewTo;
-    });
-    const values = points.map((point) => point.avg_ms).filter((value) => typeof value === "number");
-    const scale = robustScale(values);
+    const layout = { width, height, padL: 52, padR: 12, plotTop: 16, plotBottom: PLOT_H - 12, rulerTop: PLOT_H };
+    const visible = visiblePoints(state);
+    const scale = combinedScale(visible);
     ctx.fillStyle = "#f8fafc";
-    ctx.fillRect(layout.padL, plotTop, layout.width - layout.padL - layout.padR, plotBottom - plotTop);
-    ctx.fillStyle = "#5d6b7a";
-    ctx.textAlign = "left";
-    ctx.fillText(isp.name, 8, top + 14);
+    ctx.fillRect(layout.padL, layout.plotTop, width - layout.padL - layout.padR, layout.plotBottom - layout.plotTop);
     if (!scale) {
-      ctx.fillText("无采样", layout.padL + 8, (plotTop + plotBottom) / 2);
-      return `${isp.name} 无采样`;
+      ctx.fillStyle = "#5d6b7a";
+      ctx.fillText("还没有可画的延迟", layout.padL + 8, (layout.plotTop + layout.plotBottom) / 2);
+      drawRuler(ctx, layout, state);
+      return;
     }
-    const spikes = values.filter((value) => value > scale.max || value < scale.min).length;
-    const caption = `约 ${Math.round(scale.center)} ms · 抖动 ${Math.round(scale.jitter)} ms${spikes ? ` · 尖峰 ${spikes}` : ""}`;
-    ctx.fillText(caption, 46, top + 14);
-    shadeEvenings(ctx, layout, state, plotTop, plotBottom);
-    const yOf = (ms) => plotBottom - ((ms - scale.min) / (scale.max - scale.min)) * (plotBottom - plotTop);
-    const xOf = (iso) => layout.padL + ((Date.parse(iso) - state.viewFrom) / (state.viewTo - state.viewFrom)) * (layout.width - layout.padL - layout.padR);
-    const bandTop = yOf(scale.center + scale.jitter);
-    const bandBottom = yOf(scale.center - scale.jitter);
-    ctx.fillStyle = hexAlpha(isp.color, 0.13);
-    ctx.fillRect(layout.padL, Math.min(bandTop, bandBottom), layout.width - layout.padL - layout.padR, Math.abs(bandBottom - bandTop));
-    ctx.strokeStyle = hexAlpha(isp.color, 0.55);
-    ctx.setLineDash([3, 3]);
-    ctx.beginPath();
-    ctx.moveTo(layout.padL, yOf(scale.center));
-    ctx.lineTo(layout.width - layout.padR, yOf(scale.center));
-    ctx.stroke();
-    ctx.setLineDash([]);
+    shadeEvenings(ctx, layout, state);
+    const yOf = (ms) => layout.plotBottom - ((ms - scale.min) / (scale.max - scale.min)) * (layout.plotBottom - layout.plotTop);
+    const xOf = (iso) => layout.padL + ((Date.parse(iso) - state.viewFrom) / (state.viewTo - state.viewFrom)) * (width - layout.padL - layout.padR);
     const bucketMs = state.data.bucket_seconds * 1000;
-    ctx.strokeStyle = isp.color;
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    let pen = false;
-    let previous = null;
-    for (const point of points) {
-      if (typeof point.avg_ms !== "number" || point.avg_ms < scale.min || point.avg_ms > scale.max) {
-        pen = false;
-        previous = null;
-        continue;
+    const captions = [];
+    for (const isp of ISPS) {
+      const points = visible.filter((item) => item.isp === isp.key).map((item) => item.point);
+      const local = scale.series[isp.key];
+      const spikes = points.filter((point) => typeof point.avg_ms === "number" && isSpike(point.avg_ms, local)).length;
+      captions.push(local
+        ? `${isp.name} 约 ${Math.round(local.center)} ms 抖动 ${Math.round(local.jitter)} ms${spikes ? ` 尖峰 ${spikes}` : ""}`
+        : `${isp.name} 无采样`);
+      ctx.strokeStyle = isp.color;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      let drawing = false;
+      let previous = null;
+      for (const point of points) {
+        if (typeof point.avg_ms !== "number" || isSpike(point.avg_ms, local)) {
+          drawing = false;
+          previous = null;
+          continue;
+        }
+        const x = xOf(point.t);
+        const y = yOf(point.avg_ms);
+        const gap = previous && Date.parse(point.t) - Date.parse(previous.t) > bucketMs * 1.5;
+        if (!drawing || gap) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+        drawing = true;
+        previous = point;
       }
-      const x = xOf(point.t);
-      const y = yOf(point.avg_ms);
-      if (!pen || (previous && Date.parse(point.t) - Date.parse(previous.t) > bucketMs * 1.5)) {
-        ctx.moveTo(x, y);
-      } else ctx.lineTo(x, y);
-      pen = true;
-      previous = point;
-    }
-    ctx.stroke();
-    for (const point of points) {
-      const x = xOf(point.t);
-      if (typeof point.avg_ms === "number" && point.avg_ms >= scale.min && point.avg_ms <= scale.max) {
-        ctx.fillStyle = isp.color;
-        ctx.beginPath();
-        ctx.arc(x, yOf(point.avg_ms), 2.2, 0, Math.PI * 2);
-        ctx.fill();
-        if (typeof point.max_ms === "number" && point.max_ms > scale.max) markSpike(ctx, x, plotTop, point.max_ms, isp.color);
-      } else if (typeof point.avg_ms === "number") {
-        markSpike(ctx, x, point.avg_ms > scale.max ? plotTop : plotBottom, point.avg_ms, isp.color);
-      } else if (point.total > 0 && point.fail === point.total) {
-        ctx.strokeStyle = isp.color;
-        ctx.beginPath();
-        ctx.moveTo(x, plotBottom + 3);
-        ctx.lineTo(x + 3, plotBottom + 9);
-        ctx.lineTo(x - 3, plotBottom + 9);
-        ctx.closePath();
-        ctx.stroke();
+      ctx.stroke();
+      for (const point of points) {
+        const x = xOf(point.t);
+        if (typeof point.avg_ms === "number" && isSpike(point.avg_ms, local)) {
+          markSpike(ctx, x, point.avg_ms > scale.max ? layout.plotTop : layout.plotBottom, point.avg_ms, isp.color);
+        } else if (point.total > 0 && point.fail === point.total) {
+          ctx.strokeStyle = isp.color;
+          ctx.beginPath();
+          ctx.moveTo(x, layout.plotBottom + 2);
+          ctx.lineTo(x + 3, layout.plotBottom + 8);
+          ctx.lineTo(x - 3, layout.plotBottom + 8);
+          ctx.closePath();
+          ctx.stroke();
+        }
       }
     }
     ctx.fillStyle = "#5d6b7a";
     ctx.textAlign = "right";
-    ctx.fillText(String(Math.round(scale.max)), layout.padL - 4, plotTop + 10);
-    ctx.fillText(String(Math.round(scale.min)), layout.padL - 4, plotBottom);
+    ctx.fillText(String(Math.round(scale.max)), layout.padL - 4, layout.plotTop + 10);
+    ctx.fillText(String(Math.round(scale.min)), layout.padL - 4, layout.plotBottom);
     ctx.textAlign = "left";
-    return `${isp.name} 约 ${Math.round(scale.center)} ms 抖动 ${Math.round(scale.jitter)} ms 纵轴 ${Math.round(scale.min)}-${Math.round(scale.max)}`;
+    drawRuler(ctx, layout, state);
+    const summary = canvas.parentElement.querySelector(".lane-summary");
+    if (summary) summary.textContent = `${captions.join(" · ")} · 纵轴 ${Math.round(scale.min)}-${Math.round(scale.max)}`;
+  }
+
+  function visiblePoints(state) {
+    const rows = [];
+    for (const isp of ISPS) {
+      for (const point of state.machine.series[isp.key] || []) {
+        const t = Date.parse(point.t);
+        if (t >= state.viewFrom && t <= state.viewTo) rows.push({ isp: isp.key, point });
+      }
+    }
+    rows.sort((a, b) => (a.point.t < b.point.t ? -1 : 1));
+    return rows;
+  }
+
+  function sampleBounds(machine, retentionFrom, retentionTo, bucketMs) {
+    let min = Infinity;
+    let max = -Infinity;
+    for (const isp of ISPS) {
+      for (const point of machine.series[isp.key] || []) {
+        const t = Date.parse(point.t);
+        if (t >= retentionFrom && t <= retentionTo) {
+          min = Math.min(min, t);
+          max = Math.max(max, t);
+        }
+      }
+    }
+    if (!Number.isFinite(min)) return { from: retentionTo - bucketMs * 6, to: retentionTo, empty: true };
+    const pad = Math.max((max - min) * 0.08, bucketMs);
+    return {
+      from: Math.max(retentionFrom, min - pad),
+      to: Math.min(retentionTo, Math.max(max + pad, min + bucketMs * 2)),
+      empty: false,
+    };
   }
 
   function markSpike(ctx, x, y, value, color) {
     ctx.fillStyle = color;
     ctx.beginPath();
-    ctx.moveTo(x, y + 2);
-    ctx.lineTo(x + 4, y + 9);
-    ctx.lineTo(x - 4, y + 9);
+    ctx.moveTo(x, y + 1);
+    ctx.lineTo(x + 4, y + 8);
+    ctx.lineTo(x - 4, y + 8);
     ctx.closePath();
     ctx.fill();
     ctx.fillStyle = "#1b2430";
     ctx.textAlign = "left";
-    ctx.fillText(String(Math.round(value)), x + 6, y + 11);
+    ctx.fillText(String(Math.round(value)), x + 6, y + 10);
   }
 
-  function shadeEvenings(ctx, layout, state, plotTop, plotBottom) {
+  function shadeEvenings(ctx, layout, state) {
     const plotW = layout.width - layout.padL - layout.padR;
     const span = state.viewTo - state.viewFrom;
+    if (!(span > 0)) return;
     let hour = Math.floor(state.viewFrom / 3600000) * 3600000;
-    ctx.fillStyle = "rgba(212, 146, 42, 0.10)";
+    ctx.fillStyle = "rgba(212, 146, 42, 0.12)";
     while (hour < state.viewTo) {
       const sgtHour = new Date(hour + SGT).getUTCHours();
       if (sgtHour >= 19 && sgtHour < 23) {
@@ -240,7 +267,7 @@
         const end = Math.min(hour + 3600000, state.viewTo);
         const x = layout.padL + ((start - state.viewFrom) / span) * plotW;
         const w = ((end - start) / span) * plotW;
-        ctx.fillRect(x, plotTop, w, plotBottom - plotTop);
+        ctx.fillRect(x, layout.plotTop, w, layout.plotBottom - layout.plotTop);
       }
       hour += 3600000;
     }
@@ -250,30 +277,24 @@
     const top = layout.rulerTop + 8;
     const plotW = layout.width - layout.padL - layout.padR;
     ctx.fillStyle = "#e7edf3";
-    ctx.fillRect(layout.padL, top, plotW, 16);
-    const full = state.fullTo - state.fullFrom;
+    ctx.fillRect(layout.padL, top, plotW, 14);
+    const full = state.fullTo - state.fullFrom || 1;
     const x0 = layout.padL + ((state.viewFrom - state.fullFrom) / full) * plotW;
     const x1 = layout.padL + ((state.viewTo - state.fullFrom) / full) * plotW;
     ctx.fillStyle = "rgba(29, 111, 191, 0.35)";
-    ctx.fillRect(x0, top, Math.max(2, x1 - x0), 16);
+    ctx.fillRect(x0, top, Math.max(2, x1 - x0), 14);
     ctx.fillStyle = "#5d6b7a";
     ctx.textAlign = "left";
-    ctx.fillText(shortTime(state.fullFrom), layout.padL, layout.height - 6);
+    ctx.fillText(shortTime(state.fullFrom), layout.padL, layout.height - 4);
     ctx.textAlign = "right";
-    ctx.fillText(shortTime(state.fullTo), layout.width - layout.padR, layout.height - 6);
+    ctx.fillText(shortTime(state.fullTo), layout.width - layout.padR, layout.height - 4);
     ctx.textAlign = "center";
-    ctx.fillText("新加坡晚间 19:00–23:00", layout.padL + plotW / 2, layout.height - 6);
-  }
-
-  function timeAt(layout, state, x) {
-    const plotW = layout.width - layout.padL - layout.padR;
-    const ratio = clamp((x - layout.padL) / plotW, 0, 1);
-    return state.fullFrom + ratio * (state.fullTo - state.fullFrom);
+    ctx.fillText("新加坡晚间 19:00–23:00", layout.padL + plotW / 2, layout.height - 4);
   }
 
   function brushHit(layout, state, x) {
     const plotW = layout.width - layout.padL - layout.padR;
-    const full = state.fullTo - state.fullFrom;
+    const full = state.fullTo - state.fullFrom || 1;
     const x0 = layout.padL + ((state.viewFrom - state.fullFrom) / full) * plotW;
     const x1 = layout.padL + ((state.viewTo - state.fullFrom) / full) * plotW;
     if (Math.abs(x - x0) < 8) return "start";
@@ -283,14 +304,37 @@
   }
 
   function layoutOf(canvas) {
-    const laneH = 108;
-    return {
-      width: canvas.clientWidth || 720,
-      padL: 58,
-      padR: 12,
-      laneH,
-      rulerTop: laneH * 3,
-    };
+    return { width: canvas.clientWidth || 720, padL: 52, padR: 12, rulerTop: PLOT_H };
+  }
+
+  function timeAt(layout, state, x) {
+    const plotW = layout.width - layout.padL - layout.padR;
+    const ratio = clamp((x - layout.padL) / plotW, 0, 1);
+    return state.fullFrom + ratio * (state.fullTo - state.fullFrom);
+  }
+
+  function combinedScale(visible) {
+    const series = {};
+    let min = Infinity;
+    let max = -Infinity;
+    for (const isp of ISPS) {
+      const values = visible
+        .filter((item) => item.isp === isp.key && typeof item.point.avg_ms === "number")
+        .map((item) => item.point.avg_ms);
+      const local = robustScale(values);
+      if (!local) continue;
+      series[isp.key] = local;
+      min = Math.min(min, local.min);
+      max = Math.max(max, local.max);
+    }
+    if (!Number.isFinite(min)) return null;
+    if (max - min < 8) max = min + 8;
+    return { min, max, series };
+  }
+
+  function isSpike(value, local) {
+    if (!local) return false;
+    return value > local.max || value < local.min;
   }
 
   function robustScale(values) {
@@ -302,21 +346,13 @@
     const mad = deviations[Math.floor((deviations.length - 1) / 2)] || 0;
     let jitter = mad * 1.4826;
     if (jitter < 1) jitter = Math.max((at(0.75) - at(0.25)) / 2, 1);
-    const pad = Math.max(jitter * 4, center * 0.12, 8);
+    const pad = Math.max(jitter * 4, center * 0.2, 8);
     return { min: Math.max(0, center - pad), max: center + pad, center, jitter };
   }
 
   function shortTime(ms) {
     const date = new Date(ms);
     return `${date.getMonth() + 1}/${date.getDate()} ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-  }
-
-  function hexAlpha(hex, alpha) {
-    const value = hex.replace("#", "");
-    const r = Number.parseInt(value.slice(0, 2), 16);
-    const g = Number.parseInt(value.slice(2, 4), 16);
-    const b = Number.parseInt(value.slice(4, 6), 16);
-    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
   }
 
   function clamp(value, min, max) {
