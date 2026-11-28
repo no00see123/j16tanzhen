@@ -1,5 +1,12 @@
 {
   "name": "j16tanzhen",
   "main": "src/index.js",
-  "compatibility_date": "2026-11-28"
+  "compatibility_date": "2026-11-28",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "j16tanzhen",
+      "database_id": "09d8acba-0112-488c-a5f1-383059cd9022"
+    }
+  ]
 }
