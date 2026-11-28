@@ -110,6 +110,13 @@ h1 { font-size: 1.45rem; line-height: 1.2; margin: 0; }
 .route h3 { margin: 0.8rem 0 0.3rem; font-size: 1rem; }
 .route ol { margin: 0.2rem 0 0.7rem; padding-left: 1.2rem; font-size: 0.86rem; }
 .install-cmd { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82rem; }
+.role-field { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 0.9rem; padding: 0.7rem 0.8rem 0.8rem; }
+.role-field legend { padding: 0 0.3rem; font-weight: 650; }
+.role-choices { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+.role-choice { display: inline-flex; align-items: center; gap: 0.35rem; border: 1px solid var(--line); border-radius: 8px; padding: 0.4rem 0.7rem; white-space: nowrap; }
+.role-choice:has(input:checked) { background: var(--text); color: #fff; border-color: var(--text); }
+.purity h3, .route h3 { margin: 0.8rem 0 0.3rem; font-size: 1rem; }
+.purity ul { margin: 0.2rem 0 0.6rem; padding-left: 1.1rem; }
 select {
   width: 100%;
   border: 1px solid var(--line);

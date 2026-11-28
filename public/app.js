@@ -38,7 +38,15 @@ document.addEventListener("click", (event) => {
     removeMachine(button.dataset.delete, button.dataset.name || "");
   } else if (button.id === "copy-install") {
     copyInstall(button);
+  } else if (button.dataset.pause) {
+    toggleProbe(button.dataset.pause, button.dataset.paused === "1");
   }
+});
+
+document.addEventListener("change", (event) => {
+  if (event.target.name !== "role") return;
+  const hint = document.querySelector("#role-live-hint");
+  if (hint) hint.textContent = roleHint(event.target.value);
 });
 
 document.addEventListener("change", (event) => {
@@ -226,7 +234,7 @@ function captureDraft() {
           name: machine.name.value,
           public_ipv4: machine.public_ipv4.value,
           check_port: machine.check_port.value,
-          role: machine.role.value,
+          role: machine.querySelector('input[name="role"]:checked')?.value || "direct",
         }
       : null,
     targets: targets
@@ -275,7 +283,6 @@ function renderMessage(text) {
 }
 
 function renderPanel(data) {
-  const range = `${localTime(data.from)} – ${localTime(data.now)}`;
   const targetLine = data.targets.length
     ? data.targets.map((target) => `${ispName(target.isp)} ${target.host}:${target.port ?? 80}`).join(" · ")
     : "还没有共用探测目标";
@@ -284,7 +291,7 @@ function renderPanel(data) {
       <header class="top">
         <div>
           <h1>三网延迟</h1>
-          <p class="sub">固定近 3 天 · ${esc(range)}</p>
+          <p class="sub">最长显示近 3 天</p>
         </div>
         <div class="toolbar">
           <button type="button" data-view="chart" aria-pressed="${view === "chart"}">曲线</button>
@@ -318,6 +325,17 @@ function adminHtml(data) {
       ${freshToken ? tokenHtml() : ""}
       <p class="error">${esc(formError)}</p>
       <form id="add-machine">
+        <fieldset class="role-field">
+          <legend>角色</legend>
+          <div class="role-choices">
+            ${ROLES.map((role) => `
+              <label class="role-choice">
+                <input type="radio" name="role" value="${role.value}" ${((machine?.role || "direct") === role.value) ? "checked" : ""} />
+                <span>${role.name}</span>
+              </label>`).join("")}
+          </div>
+          <p class="hint" id="role-live-hint">${esc(roleHint(machine?.role || "direct"))}</p>
+        </fieldset>
         <div class="grid-3">
           <div>
             <label for="machine-name">机器名称</label>
@@ -330,12 +348,6 @@ function adminHtml(data) {
           <div>
             <label for="machine-port">本机检测端口</label>
             <input id="machine-port" name="check_port" inputmode="numeric" value="${esc(machine?.check_port || "443")}" />
-          </div>
-          <div>
-            <label for="machine-role">角色</label>
-            <select id="machine-role" name="role">
-              ${ROLES.map((role) => `<option value="${role.value}" ${((machine?.role || "direct") === role.value) ? "selected" : ""}>${role.name}</option>`).join("")}
-            </select>
           </div>
         </div>
         <div class="actions"><button class="primary" type="submit">添加机器</button></div>
@@ -401,7 +413,7 @@ function body(data) {
 function machineCard(machine) {
   const notes = machineNotes(machine);
   const chart = `
-    <p class="hint">每条线用自己的常见延迟做纵轴。尖峰单独标出，不把别的机器或别的运营商拉开。滚轮缩放，拖动平移，下方时间条选择区间，双击回到近 3 天。阴影是新加坡时间 19:00–23:00。</p>
+    <p class="hint">三条线在同一张图上。横轴只覆盖已有采样，最长 3 天。纵轴按常见延迟，尖峰单独标出，不改曲线。滚轮缩放，拖动平移，下方时间条选择区间，双击回到全部已有数据。阴影是新加坡时间 19:00–23:00。</p>
     <div class="chart-host" data-chart="${esc(machine.id)}"></div>`;
   const route = routeHtml(machine);
   const purity = `<p>${purityHtml(machine)}</p>${machine.role === "landing" ? `<p class="hint">智能 ASN 判断尚未接入，这里只显示探针上报的原始 ASN。</p>` : ""}`;
@@ -413,7 +425,7 @@ function machineCard(machine) {
       <p class="hint">${esc(roleHint(machine.role))}</p>
       <div class="notes">${notes.map((note) => `<span class="note ${note.kind}">${esc(note.text)}</span>`).join("")}</div>
       <p class="meta">${machineMeta(machine)}</p>
-      <p class="row-actions">${itdogHtml(machine)} <button type="button" data-delete="${esc(machine.id)}" data-name="${esc(machine.name)}">删除</button></p>`;
+      <p class="row-actions">${itdogHtml(machine)} <button type="button" data-pause="${esc(machine.id)}" data-paused="${machine.probe_paused ? "1" : "0"}">${machine.probe_paused ? "继续探测" : "暂停探测"}</button> <button type="button" data-delete="${esc(machine.id)}" data-name="${esc(machine.name)}">删除</button></p>`;
   const bodyOrder = machine.role === "landing" ? `${purity}${chart}${route}` : machine.role === "relay" ? `${chart}${route}${purity}` : `${chart}${purity}${route}`;
   return `<article class="card">${head}${bodyOrder}</article>`;
 }
@@ -421,11 +433,27 @@ function machineCard(machine) {
 function routeHtml(machine) {
   const routes = ISPS.map((isp) => ({ isp, sample: machine.routes?.[isp.key] })).filter((item) => item.sample);
   if (!routes.length) {
-    return `<section class="route"><h3>回程线路</h3><p class="hint">还没有实测跳点。探针如果装了 TCP traceroute，会大约每 30 分钟上报一次；没有这个工具时，延迟上报不受影响。未识别的跳点显示未知，不会猜线路。</p></section>`;
+    return `<section class="route"><h3>回程线路</h3><p class="hint">${esc(routeStatusText(machine.route_status))}</p></section>`;
   }
   return `<section class="route"><h3>回程线路</h3>${routes.map(({ isp, sample }) => `
-    <p><strong>${isp.name}</strong> · ${esc(sample.line_label || "未知")} · ${esc(localTime(sample.sampled_at))}</p>
-    <ol>${(sample.hops || []).map((hop) => `<li>${esc(hopText(hop))}</li>`).join("")}</ol>`).join("")}</section>`;
+    <p><strong>${isp.name}</strong> ${esc(lineQuality(sample.line_label))} · ${esc(localTime(sample.sampled_at))}</p>
+    <details><summary>实测跳点</summary><ol>${(sample.hops || []).map((hop) => `<li>${esc(hopText(hop))}</li>`).join("")}</ol></details>`).join("")}</section>`;
+}
+
+function routeStatusText(status) {
+  if (status === "missing_tool") return "这台 VPS 没有 traceroute，所以还没有回程结果。可另行执行 sudo apt-get install traceroute。延迟上报不受影响。";
+  if (status === "unsupported") return "traceroute 不支持 TCP 模式，没有改用 ICMP，所以没有跳点。";
+  if (status === "empty") return "已经做过 TCP traceroute，没有解析到跳点。";
+  return "等待探针第一次线路探测。";
+}
+
+function lineQuality(label) {
+  if (!label) return "未知";
+  return label.split(",").map((part) => {
+    if (part === "CN2" || part === "9929" || part === "CMIN2") return `${part} 优质`;
+    if (part === "163" || part === "4837" || part === "CMI") return `${part} 普通`;
+    return part;
+  }).join("、");
 }
 
 function hopText(hop) {
@@ -477,24 +505,37 @@ function itdogHtml(machine) {
 }
 
 function purityHtml(machine) {
-  return `<span class="meta">纯净度：${esc(purityText(machine))}</span>`;
+  const lines = purityLines(machine);
+  return `<div class="purity"><h3>纯净度</h3><ul>${lines.map((line) => `<li>${esc(line)}</li>`).join("")}</ul></div>`;
 }
 
 function purityText(machine) {
+  return purityLines(machine).join(" · ");
+}
+
+function purityLines(machine) {
   const purity = machine.purity || {};
-  if (!purity.reported_at && purity.fraud_score == null) return "安装探针并上报后显示";
-  const parts = [];
-  if (purity.fraud_score == null) parts.push("已上报，暂无评分");
-  else parts.push(`分数 ${formatScore(purity.fraud_score)}（${purityBand(purity.fraud_score)}，越低越干净）`);
-  const residential = flag(purity.is_residential);
-  const broadcast = flag(purity.is_broadcast);
-  if (residential === true) parts.push("住宅");
-  else if (residential === false) parts.push("非住宅");
-  if (broadcast === true) parts.push("广播");
-  else if (broadcast === false) parts.push("非广播");
-  if (purity.asn) parts.push(`ASN ${purity.asn}`);
-  if (purity.as_organization) parts.push(purity.as_organization);
-  return parts.join(" · ");
+  const detail = purity.detail || {};
+  if (!purity.reported_at && purity.fraud_score == null && !detail.ip) return ["等待第一次纯净度结果"];
+  const lines = [];
+  const ip = detail.ip || purity.ip;
+  if (ip) lines.push(`IP ${ip}`);
+  if (purity.fraud_score != null) lines.push(`分数 ${formatScore(purity.fraud_score)}（${purityBand(purity.fraud_score)}，越低越干净）`);
+  const residential = flag(detail.isResidential ?? purity.is_residential);
+  const broadcast = flag(detail.isBroadcast ?? purity.is_broadcast);
+  if (residential === true) lines.push("住宅");
+  else if (residential === false) lines.push("非住宅");
+  if (broadcast === true) lines.push("广播地址");
+  else if (broadcast === false) lines.push("非广播");
+  const asn = detail.asn || purity.asn;
+  const org = detail.asOrganization || purity.as_organization;
+  if (asn || org) lines.push(`ASN ${[asn, org].filter(Boolean).join(" ")}`);
+  const geo = [detail.country, detail.region, detail.city].filter(Boolean).join(" ");
+  if (geo) lines.push(geo);
+  if (detail.timezone) lines.push(String(detail.timezone));
+  if (detail.postalCode) lines.push(`邮编 ${detail.postalCode}`);
+  if (!lines.length) lines.push("已收到上报，官方接口没有可显示的字段");
+  return lines;
 }
 
 function purityBand(score) {
@@ -516,16 +557,30 @@ function flag(value) {
 
 function machineNotes(machine) {
   const notes = [];
-  if (machine.offline) notes.push({ kind: "silent", text: "探针长时间未上报" });
+  if (machine.probe_paused) notes.push({ kind: "silent", text: "探测已暂停" });
+  else if (machine.offline) notes.push({ kind: "silent", text: "探针长时间未上报" });
   const points = allPoints(machine);
   if (points.length === 0) notes.push({ kind: "gap", text: "历史数据缺失" });
-  if (points.some((point) => point.fail > 0)) {
-    notes.push({ kind: "fail", text: "探针已上报，但目标 TCP 连接失败" });
-  }
-  if (!machine.offline && points.length > 0 && points.every((point) => point.fail === 0)) {
+  const latestFailed = ISPS.some((isp) => {
+    const series = machine.series[isp.key] || [];
+    const last = series[series.length - 1];
+    return last && last.total > 0 && last.fail === last.total;
+  });
+  if (latestFailed) notes.push({ kind: "fail", text: "探针已上报，但目标 TCP 连接失败" });
+  if (!machine.probe_paused && !machine.offline && points.length > 0 && !latestFailed) {
     notes.push({ kind: "ok", text: "上报正常" });
   }
   return notes;
+}
+
+async function toggleProbe(id, paused) {
+  const result = await api(`/api/admin/machines/${id}/probe`, {
+    method: "POST",
+    body: JSON.stringify({ paused: !paused }),
+  });
+  if (!result.response.ok) formError = errorText(result.data.error);
+  skipCapture = true;
+  refresh();
 }
 
 function statusText(machine) {
@@ -592,6 +647,7 @@ function errorText(code) {
     invalid_targets: "目标主机或端口无效。",
     invalid_role: "角色无效。",
     invalid_route: "线路跳点无效。",
+    invalid_pause: "暂停状态无效。",
     unauthorized: "登录已失效，请重新进入。",
     not_found: "没有找到这台机器。",
     database_error: "数据库还没完成迁移，或写入失败。",
