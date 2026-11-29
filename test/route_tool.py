@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -152,8 +153,67 @@ class InstallScriptTest(unittest.TestCase):
         self.assertIn('role !== "landing"', rules)
         self.assertIn('role === "direct"', rules)
         placeholder = app.split("function interconnectHtml", 1)[1].split("function routeHtml", 1)[0]
-        self.assertIn("还没有国际互联测量", placeholder)
+        self.assertIn("等待第一次国际互联探测", placeholder)
+        self.assertNotIn("还没有国际互联测量", placeholder)
+        self.assertIn("info.hint", placeholder)
+        self.assertNotIn("晚高峰明显高于深夜", placeholder)
         self.assertNotIn("人机", placeholder)
+        card_inventory = card.split("showsInterconnect", 1)[0]
+        self.assertIn("inventoryHtml", card_inventory)
+        self.assertNotIn("showsPurity(role) ? inventoryHtml", card)
+
+
+class InterconnectScheduleTest(unittest.TestCase):
+    def test_windows_match_panel_and_cover_only_four_dayparts(self):
+        logic = (ROOT / "src" / "logic.js").read_text(encoding="utf-8")
+        found = re.findall(r'id: "([a-z]+)", label: "[^"]+", startHour: (\d+), endHour: (\d+)', logic)
+        self.assertEqual(
+            [(name, int(start), int(end)) for name, start, end in found],
+            list(probe.DAYPARTS),
+        )
+        self.assertEqual(probe.DAYPARTS[2], ("evening", 19, 23))
+        self.assertGreaterEqual(probe.BURST_COUNT, 10)
+        self.assertNotIn("sgp-ping.vultr.com", (ROOT / "probe" / "j16probe.py").read_text(encoding="utf-8"))
+        self.assertNotIn("1.1.1.1", (ROOT / "probe" / "j16probe.py").read_text(encoding="utf-8"))
+        self.assertNotIn("8.8.8.8", (ROOT / "probe" / "j16probe.py").read_text(encoding="utf-8"))
+
+    def test_daypart_and_week_follow_singapore(self):
+        cases = [
+            ("2026-11-29T12:00:00Z", "evening", "2026-W48"),
+            ("2026-11-29T00:30:00Z", "morning", "2026-W48"),
+            ("2026-11-29T02:00:00Z", None, "2026-W48"),
+            ("2026-11-29T05:00:00Z", "afternoon", "2026-W48"),
+            ("2026-11-29T07:00:00Z", None, "2026-W48"),
+            ("2026-11-28T17:30:00Z", "late", "2026-W48"),
+            ("2026-11-28T16:00:00Z", None, "2026-W48"),
+            ("2026-11-28T20:00:00Z", None, "2026-W48"),
+            ("2026-11-29T15:00:00Z", None, "2026-W48"),
+            ("2026-11-29T10:59:00Z", None, "2026-W48"),
+            ("2026-11-29T11:00:00Z", "evening", "2026-W48"),
+            ("2026-11-30T00:30:00+08:00", None, "2026-W49"),
+            ("2027-01-01T02:00:00+08:00", "late", "2026-W53"),
+        ]
+        for raw, daypart, week in cases:
+            when = probe.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            self.assertEqual(probe.current_daypart(when), daypart, raw)
+            self.assertEqual(probe.iso_week_key(when), week, raw)
+
+    def test_average_ignores_failures_and_due_respects_the_window(self):
+        avg, success, fail = probe.burst_average([(True, 10.0), (False, None), (True, 30.0), (True, 20.0)])
+        self.assertEqual(avg, 20.0)
+        self.assertEqual((success, fail), (3, 1))
+        empty, success, fail = probe.burst_average([(False, None), (False, None)])
+        self.assertIsNone(empty)
+        self.assertEqual((success, fail), (0, 2))
+
+        inside = probe.datetime.fromisoformat("2026-11-29T12:00:00+00:00")
+        outside = probe.datetime.fromisoformat("2026-11-29T10:00:00+00:00")
+        self.assertEqual(probe.interconnect_due(inside, [], {}), "evening")
+        self.assertIsNone(probe.interconnect_due(outside, [], {}))
+        self.assertIsNone(probe.interconnect_due(inside, ["evening"], {}))
+        state = {"done": ("2026-W48", "evening")}
+        self.assertIsNone(probe.interconnect_due(inside, [], state))
+        self.assertEqual(probe.interconnect_due(inside, ["morning"], {}), "evening")
 
 
 if __name__ == "__main__":

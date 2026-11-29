@@ -102,8 +102,11 @@ h1 { font-size: 1.45rem; line-height: 1.2; margin: 0; }
 }
 
 .note.silent { color: var(--silent); }
-.note.fail { color: var(--fail); }
+.note.fail, .note.expired { color: var(--fail); }
 .note.gap { color: var(--gap); }
+.note.soon, .note.expired { font-weight: 650; }
+.note.soon { color: var(--silent); background: #fff7e8; border-color: #e6c48a; }
+.note.expired { background: #fff1ee; border-color: #f0b4a8; }
 
 .chart-host { margin-top: 0.4rem; }
 .chart-tools { display: flex; justify-content: flex-end; }
@@ -114,6 +117,10 @@ button.scale-toggle[aria-pressed="true"] { background: #fff; color: var(--text);
 .install-box summary { cursor: pointer; width: fit-content; }
 .lane-summary { margin: 0.2rem 0 0; color: var(--muted); font-size: 0.86rem; }
 .route h3, .purity h3, .interconnect h3 { margin: 0.8rem 0 0.3rem; font-size: 1rem; }
+.inventory { margin: 0.35rem 0 0.15rem; }
+.inventory-line { margin: 0.15rem 0 0.35rem; }
+.inventory-edit summary { cursor: pointer; width: fit-content; }
+.interconnect-row { display: flex; flex-wrap: wrap; gap: 0.35rem 0.9rem; margin: 0.15rem 0; }
 .backtrace-table { font-size: 0.86rem; }
 .backtrace-table th, .backtrace-table td { white-space: nowrap; }
 .route ol { margin: 0.2rem 0 0.7rem; padding-left: 1.2rem; font-size: 0.86rem; }

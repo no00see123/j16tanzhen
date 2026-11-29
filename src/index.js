@@ -1,3 +1,13 @@
+import {
+  INTERCONNECT_RETENTION_MS,
+  inventoryView,
+  parseInterconnect,
+  parseInventory,
+  presentInterconnect,
+  probeInterconnectPayload,
+  weekKey,
+} from "./logic.js";
+
 const ISPS = ["telecom", "unicom", "mobile"];
 const ROLES = ["direct", "relay", "landing"];
 const BUCKET_MS = 5 * 60 * 1000;
@@ -32,6 +42,7 @@ async function handleApi(request, env, url) {
     if (route === "GET /api/probe/config") return probeConfig(request, env);
     if (route === "POST /api/ingest") return ingest(request, env);
     const machinePath = /^\/api\/admin\/machines\/([0-9a-f-]{36})$/i.exec(url.pathname);
+    if (request.method === "PUT" && machinePath) return updateInventory(request, env, machinePath[1]);
     if (request.method === "DELETE" && machinePath) return deleteMachine(request, env, machinePath[1]);
     const probePath = /^\/api\/admin\/machines\/([0-9a-f-]{36})\/probe$/i.exec(url.pathname);
     if (request.method === "POST" && probePath) return setProbePaused(request, env, probePath[1]);
@@ -66,12 +77,14 @@ async function panel(request, env) {
   if (auth) return auth;
   const now = new Date();
   const from = new Date(now.getTime() - RETENTION_MS);
-  const [machineRows, targetRows, measurementRows, routeRows] = await Promise.all([
+  const [machineRows, targetRows, measurementRows, routeRows, interconnectRows] = await Promise.all([
     env.DB.prepare(
       `SELECT m.id, m.name, m.created_at, m.last_seen_at, m.public_ipv4, m.check_port, m.role,
               m.probe_paused, m.route_status, m.purity_json,
               m.purity_fraud_score, m.purity_is_residential, m.purity_is_broadcast,
               m.purity_ip, m.purity_asn, m.purity_as_organization, m.purity_reported_at,
+              m.plan_name, m.cpu_label, m.memory_label, m.traffic_label, m.expires_on,
+              m.fee_cents, m.fee_period,
               t.token_plain AS ingest_token
        FROM machines m
        LEFT JOIN ingest_tokens t ON t.machine_id = m.id
@@ -94,6 +107,14 @@ async function panel(request, env) {
        ORDER BY sampled_at DESC`,
     )
       .bind(from.toISOString())
+      .all(),
+    env.DB.prepare(
+      `SELECT machine_id, region, daypart, sampled_at, avg_ms
+       FROM interconnect_samples
+       WHERE sampled_at >= ?
+       ORDER BY sampled_at DESC`,
+    )
+      .bind(new Date(now.getTime() - INTERCONNECT_RETENTION_MS).toISOString())
       .all(),
   ]);
 
@@ -142,6 +163,20 @@ async function panel(request, env) {
     };
   }
 
+  const interconnectByMachine = new Map();
+  const seenInterconnect = new Set();
+  for (const row of interconnectRows.results) {
+    const key = `${row.machine_id}:${row.region}:${row.daypart}`;
+    if (seenInterconnect.has(key)) continue;
+    seenInterconnect.add(key);
+    let list = interconnectByMachine.get(row.machine_id);
+    if (!list) {
+      list = [];
+      interconnectByMachine.set(row.machine_id, list);
+    }
+    list.push(row);
+  }
+
   const machines = machineRows.results.map((machine) => ({
     id: machine.id,
     name: machine.name,
@@ -166,6 +201,8 @@ async function panel(request, env) {
       reported_at: machine.purity_reported_at,
       detail: parseJsonObject(machine.purity_json),
     },
+    inventory: inventoryView(machine, now),
+    interconnect: presentInterconnect(machine.role || "direct", interconnectByMachine.get(machine.id) || []),
     series: seriesByMachine.get(machine.id) ?? emptySeries(),
   }));
 
@@ -198,15 +235,33 @@ async function createMachine(request, env) {
   if (checkPort == null) return json({ error: "invalid_port" }, 400);
   const role = parseRole(body.value?.role);
   if (!role) return json({ error: "invalid_role" }, 400);
+  const inventory = parseInventory(body.value);
+  if (inventory.error) return json({ error: inventory.error }, 400);
+  const fields = inventory.inventory;
   const id = crypto.randomUUID();
   const token = newIngestToken();
   const createdAt = new Date().toISOString();
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO machines (
-         id, name, created_at, last_seen_at, public_ipv4, check_port, role
-       ) VALUES (?, ?, ?, NULL, ?, ?, ?)`,
-    ).bind(id, name, createdAt, publicIpv4, checkPort, role),
+         id, name, created_at, last_seen_at, public_ipv4, check_port, role,
+         plan_name, cpu_label, memory_label, traffic_label, expires_on, fee_cents, fee_period
+       ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      id,
+      name,
+      createdAt,
+      publicIpv4,
+      checkPort,
+      role,
+      fields.plan_name,
+      fields.cpu,
+      fields.memory,
+      fields.traffic,
+      fields.expires_on,
+      fields.fee_cents,
+      fields.fee_period,
+    ),
     env.DB.prepare(
       "INSERT INTO ingest_tokens (machine_id, token_hash, created_at, token_plain) VALUES (?, ?, ?, ?)",
     ).bind(id, await sha256Hex(token), createdAt, token),
@@ -217,6 +272,36 @@ async function createMachine(request, env) {
   );
 }
 
+async function updateInventory(request, env, id) {
+  const auth = await requirePanel(request, env);
+  if (auth) return auth;
+  const body = await readJson(request);
+  if (body.error) return json({ error: body.error }, 400);
+  const inventory = parseInventory(body.value);
+  if (inventory.error) return json({ error: inventory.error }, 400);
+  const existing = await env.DB.prepare("SELECT id FROM machines WHERE id = ?").bind(id).first();
+  if (!existing) return json({ error: "not_found" }, 404);
+  const fields = inventory.inventory;
+  await env.DB.prepare(
+    `UPDATE machines SET
+       plan_name = ?, cpu_label = ?, memory_label = ?, traffic_label = ?,
+       expires_on = ?, fee_cents = ?, fee_period = ?
+     WHERE id = ?`,
+  )
+    .bind(
+      fields.plan_name,
+      fields.cpu,
+      fields.memory,
+      fields.traffic,
+      fields.expires_on,
+      fields.fee_cents,
+      fields.fee_period,
+      id,
+    )
+    .run();
+  return json({ ok: true, inventory: inventoryView({ ...fields, cpu_label: fields.cpu, memory_label: fields.memory, traffic_label: fields.traffic }) });
+}
+
 async function deleteMachine(request, env, id) {
   const auth = await requirePanel(request, env);
   if (auth) return auth;
@@ -225,6 +310,7 @@ async function deleteMachine(request, env, id) {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM measurements WHERE machine_id = ?").bind(id),
     env.DB.prepare("DELETE FROM route_samples WHERE machine_id = ?").bind(id),
+    env.DB.prepare("DELETE FROM interconnect_samples WHERE machine_id = ?").bind(id),
     env.DB.prepare("DELETE FROM ingest_tokens WHERE machine_id = ?").bind(id),
     env.DB.prepare("DELETE FROM machines WHERE id = ?").bind(id),
   ]);
@@ -320,9 +406,16 @@ async function replaceTargets(request, env) {
 async function probeConfig(request, env) {
   const machineId = await machineIdFromToken(request, env);
   if (!machineId) return json({ error: "unauthorized" }, 401);
-  const [targets, machine] = await Promise.all([
+  const now = new Date();
+  const [targets, machine, interconnectTargets, filled] = await Promise.all([
     env.DB.prepare("SELECT id, isp, label, host, port FROM targets").all(),
-    env.DB.prepare("SELECT probe_paused FROM machines WHERE id = ?").bind(machineId).first(),
+    env.DB.prepare("SELECT probe_paused, role FROM machines WHERE id = ?").bind(machineId).first(),
+    env.DB.prepare("SELECT id, label, host, port FROM interconnect_targets").all(),
+    env.DB.prepare(
+      "SELECT daypart FROM interconnect_samples WHERE machine_id = ? AND week_key = ?",
+    )
+      .bind(machineId, weekKey(now))
+      .all(),
   ]);
   const order = new Map(ISPS.map((isp, index) => [isp, index]));
   return json({
@@ -333,6 +426,7 @@ async function probeConfig(request, env) {
       .slice()
       .sort((a, b) => order.get(a.isp) - order.get(b.isp))
       .map((target) => ({ ...target, port: target.port ?? 80 })),
+    interconnect: probeInterconnectPayload(machine?.role || "direct", interconnectTargets.results, filled.results),
   });
 }
 
@@ -350,7 +444,9 @@ async function ingest(request, env) {
   if (backtrace.error) return json({ error: "invalid_route" }, 400);
   const routeStatus = normalizeRouteStatus(body.value?.route_status);
   if (routeStatus?.error) return json({ error: "invalid_route" }, 400);
-  if (!hasResults && !purity.purity && !hasRouteInput && !backtrace.rows && !routeStatus) {
+  const interconnect = parseInterconnect(body.value?.interconnect);
+  if (interconnect.error) return json({ error: interconnect.error }, 400);
+  if (!hasResults && !purity.purity && !hasRouteInput && !backtrace.rows && !routeStatus && !interconnect.report) {
     return json({ error: "invalid_results" }, 400);
   }
 
@@ -486,6 +582,42 @@ async function ingest(request, env) {
       ),
     );
   }
+  let interconnectCount = 0;
+  if (interconnect.report) {
+    const machine = await env.DB.prepare("SELECT role FROM machines WHERE id = ?").bind(machineId).first();
+    if ((machine?.role || "direct") === "direct") {
+      const catalog = await env.DB.prepare("SELECT id, host FROM interconnect_targets").all();
+      const hosts = new Map(catalog.results.map((row) => [row.id, row.host]));
+      for (const sample of interconnect.report.samples) {
+        const host = hosts.get(sample.region);
+        if (!host) return json({ error: "invalid_interconnect" }, 400);
+        statements.push(
+          env.DB.prepare(
+            `INSERT INTO interconnect_samples (
+               machine_id, region, daypart, week_key, sampled_at, avg_ms, success_count, fail_count, host
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (machine_id, region, daypart, week_key) DO UPDATE SET
+               sampled_at = excluded.sampled_at,
+               avg_ms = excluded.avg_ms,
+               success_count = excluded.success_count,
+               fail_count = excluded.fail_count,
+               host = excluded.host`,
+          ).bind(
+            machineId,
+            sample.region,
+            interconnect.report.daypart,
+            interconnect.report.week_key,
+            interconnect.report.at.toISOString(),
+            sample.avg_ms,
+            sample.success_count,
+            sample.fail_count,
+            host,
+          ),
+        );
+        interconnectCount += 1;
+      }
+    }
+  }
   if (statements.length === 0) return json({ error: "invalid_results" }, 400);
   await env.DB.batch(statements);
   return json({
@@ -493,6 +625,7 @@ async function ingest(request, env) {
     accepted,
     routes: routes.routes.length,
     backtrace: backtrace.rows ? backtrace.rows.length : 0,
+    interconnect: interconnectCount,
     bucket_start: bucket,
     method: "tcp",
   });
@@ -511,9 +644,11 @@ async function machineIdFromToken(request, env) {
 
 async function purgeOldMeasurements(env) {
   const cutoff = new Date(Date.now() - RETENTION_MS).toISOString();
+  const interconnectCutoff = new Date(Date.now() - INTERCONNECT_RETENTION_MS).toISOString();
   await env.DB.batch([
     env.DB.prepare("DELETE FROM measurements WHERE bucket_start < ?").bind(cutoff),
     env.DB.prepare("DELETE FROM route_samples WHERE sampled_at < ?").bind(cutoff),
+    env.DB.prepare("DELETE FROM interconnect_samples WHERE sampled_at < ?").bind(interconnectCutoff),
   ]);
 }
 
