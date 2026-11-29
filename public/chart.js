@@ -40,7 +40,13 @@
     tools.append(scaleButton);
     const canvas = document.createElement("canvas");
     canvas.className = "stock-chart";
-    host.replaceChildren(summary, tools, canvas);
+    const legend = document.createElement("div");
+    legend.className = "chart-legend";
+    legend.innerHTML = '<span class="evening-key"><span class="evening-swatch"></span>阴影：新加坡时间 19:00–23:00 晚高峰</span><span class="ruler-key">下方时间条：蓝段是当前显示区间，拖动蓝段或两端可改区间</span>';
+    const tooltip = document.createElement("div");
+    tooltip.className = "chart-tooltip";
+    tooltip.hidden = true;
+    host.replaceChildren(summary, tools, canvas, legend, tooltip);
     const state = {
       machine,
       data,
@@ -51,6 +57,11 @@
       drag: null,
       follows: !saved || saved.follows,
       fullScale: Boolean(saved && saved.fullScale),
+      hover: null,
+      spikeHover: null,
+      tapStart: null,
+      clusters: [],
+      tooltip,
     };
 
     function persist() {
@@ -66,15 +77,20 @@
       scaleButton.textContent = state.fullScale ? "常见延迟" : "完整纵轴";
       scaleButton.setAttribute("aria-pressed", state.fullScale ? "true" : "false");
       paint(canvas, state);
+      updateTooltip(canvas, state);
     }
     scaleButton.addEventListener("click", () => {
       state.fullScale = !state.fullScale;
+      state.hover = null;
+      state.spikeHover = null;
       persist();
       render();
     });
 
     canvas.addEventListener("wheel", (event) => {
       if (span.empty) return;
+      state.hover = null;
+      state.spikeHover = null;
       event.preventDefault();
       const rect = canvas.getBoundingClientRect();
       const layout = layoutOf(canvas);
@@ -94,6 +110,7 @@
 
     canvas.addEventListener("pointerdown", (event) => {
       if (span.empty) return;
+      state.tapStart = { x: event.offsetX, y: event.offsetY, time: Date.now(), moved: false };
       const layout = layoutOf(canvas);
       canvas.setPointerCapture(event.pointerId);
       const edge = event.offsetY >= layout.rulerTop ? brushHit(layout, state, event.offsetX) : "pan";
@@ -106,7 +123,21 @@
       };
     });
     canvas.addEventListener("pointermove", (event) => {
-      if (!state.drag) return;
+      if (state.tapStart && (Math.abs(event.offsetX - state.tapStart.x) > 6 || Math.abs(event.offsetY - state.tapStart.y) > 6)) {
+        state.tapStart.moved = true;
+      }
+      if (!state.drag) {
+        // Hover (mouse only; touch uses a tap, handled on pointerup).
+        if (event.pointerType === "touch") return;
+        const layout = layoutOf(canvas);
+        if (event.offsetY >= layout.rulerTop) { state.hover = null; state.spikeHover = null; render(); return; }
+        state.hover = hoverAt(layout, state, event.offsetX);
+        state.spikeHover = spikeHit(state, event.offsetX, event.offsetY);
+        render();
+        return;
+      }
+      state.hover = null;
+      state.spikeHover = null;
       const layout = layoutOf(canvas);
       const plotW = layout.width - layout.padL - layout.padR;
       const full = state.fullTo - state.fullFrom;
@@ -142,13 +173,31 @@
       persist();
       render();
     });
-    canvas.addEventListener("pointerup", () => {
+    canvas.addEventListener("pointerup", (event) => {
+      const tap = state.tapStart;
+      state.tapStart = null;
       state.drag = null;
+      if (tap && !tap.moved && Date.now() - tap.time < 600) {
+        const layout = layoutOf(canvas);
+        if (tap.y < layout.rulerTop) {
+          state.hover = hoverAt(layout, state, tap.x);
+          state.spikeHover = spikeHit(state, tap.x, tap.y);
+          render();
+        }
+      }
+    });
+    canvas.addEventListener("pointerleave", () => {
+      if (state.drag) return;
+      state.hover = null;
+      state.spikeHover = null;
+      render();
     });
     canvas.addEventListener("dblclick", () => {
       state.viewFrom = state.fullFrom;
       state.viewTo = state.fullTo;
       state.follows = true;
+      state.hover = null;
+      state.spikeHover = null;
       persist();
       render();
     });
@@ -224,7 +273,7 @@
       for (const point of points) {
         const x = xOf(point.t);
         if (typeof point.avg_ms === "number" && isOffScale(point.avg_ms, scale)) {
-          spikes.push({ x, value: point.avg_ms, color: isp.color });
+          spikes.push({ x, value: point.avg_ms, color: isp.color, isp: isp.key, t: point.t });
         } else if (point.total > 0 && point.fail === point.total) {
           ctx.strokeStyle = isp.color;
           ctx.lineWidth = 1.5;
@@ -236,8 +285,10 @@
       }
     }
     const clusters = clusterSpikes(spikes, SPIKE_CLUSTER_GAP);
+    state.clusters = clusters;
     for (const cluster of clusters) markSpike(ctx, cluster.x, layout.plotTop, cluster.color);
     drawSpikeLabels(ctx, layout, labelSpikes(clusters, SPIKE_LABEL_GAP, MAX_SPIKE_LABELS));
+    drawCrosshair(ctx, layout, state, scale, yOf, xOf);
     drawTimeAxis(ctx, layout, state);
     drawRuler(ctx, layout, state);
     const summary = canvas.parentElement.querySelector(".lane-summary");
@@ -472,12 +523,115 @@
         if (spike.value > last.value) {
           last.value = spike.value;
           last.x = spike.x;
+          last.isp = spike.isp;
+          last.t = spike.t;
         }
         continue;
       }
-      clusters.push({ x: spike.x, value: spike.value, color: spike.color, count: 1 });
+      clusters.push({ x: spike.x, value: spike.value, color: spike.color, count: 1, isp: spike.isp, t: spike.t });
     }
     return clusters;
+  }
+
+  // Nearest stored 5-minute bucket per ISP at a time. Pure lookup: the
+  // returned avg_ms values are exactly the stored bucket averages.
+  function findNearestPoint(points, timeMs, maxDt) {
+    let best = null;
+    let bestDt = Infinity;
+    for (const point of points || []) {
+      const dt = Math.abs(Date.parse(point.t) - timeMs);
+      if (dt < bestDt) { bestDt = dt; best = point; }
+    }
+    return best && bestDt <= maxDt ? best : null;
+  }
+
+  function nearestAt(state, timeMs) {
+    const bucketMs = state.data.bucket_seconds * 1000;
+    return ISPS.map((isp) => ({
+      isp: isp.key,
+      point: findNearestPoint(state.machine.series[isp.key] || [], timeMs, bucketMs * 1.5),
+    }));
+  }
+
+  function viewTimeAt(layout, state, x) {
+    const plotW = layout.width - layout.padL - layout.padR;
+    const ratio = clamp((x - layout.padL) / plotW, 0, 1);
+    return state.viewFrom + ratio * (state.viewTo - state.viewFrom);
+  }
+
+  function hoverAt(layout, state, x) {
+    const clampedX = clamp(x, layout.padL, layout.width - layout.padR);
+    return { x: clampedX, timeMs: viewTimeAt(layout, state, clampedX) };
+  }
+
+  function spikeHit(state, x, y) {
+    if (!state.clusters || y > PLOT_TOP + 14) return null;
+    let best = null;
+    let bestDx = Infinity;
+    for (const cluster of state.clusters) {
+      const dx = Math.abs(cluster.x - x);
+      if (dx < bestDx) { bestDx = dx; best = cluster; }
+    }
+    return bestDx <= 14 ? best : null;
+  }
+
+  function hoverTimeText(ms) {
+    const date = new Date(ms);
+    return `${date.getMonth() + 1}/${date.getDate()} ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  }
+
+  function drawCrosshair(ctx, layout, state, scale, yOf, xOf) {
+    if (!state.hover) return;
+    const hx = clamp(state.hover.x, layout.padL, layout.width - layout.padR);
+    ctx.strokeStyle = "rgba(27, 36, 48, 0.45)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(hx, layout.plotTop);
+    ctx.lineTo(hx, layout.plotBottom);
+    ctx.stroke();
+    for (const row of nearestAt(state, state.hover.timeMs)) {
+      const point = row.point;
+      if (!point || typeof point.avg_ms !== "number") continue;
+      const isp = ISPS.find((item) => item.key === row.isp);
+      const y = isOffScale(point.avg_ms, scale) ? layout.plotTop : yOf(point.avg_ms);
+      ctx.fillStyle = isp.color;
+      ctx.beginPath();
+      ctx.arc(xOf(point.t), y, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function updateTooltip(canvas, state) {
+    const tooltip = state.tooltip;
+    if (!tooltip) return;
+    if (state.spikeHover) {
+      const cluster = state.spikeHover;
+      const isp = ISPS.find((item) => item.key === cluster.isp) || { name: "", color: cluster.color };
+      const count = cluster.count > 1 ? `（附近共 ${cluster.count} 个尖峰，最高为此值）` : "";
+      const time = cluster.t ? hoverTimeText(Date.parse(cluster.t)) : hoverTimeText(state.hover ? state.hover.timeMs : state.viewFrom);
+      tooltip.innerHTML = `<div class="tooltip-title">${time}</div><div><span style="color:${isp.color}">●</span> ${isp.name} 尖峰 ${Math.round(cluster.value)} ms${count}</div>`;
+      tooltip.hidden = false;
+    } else if (state.hover) {
+      const rows = nearestAt(state, state.hover.timeMs).filter((row) => row.point);
+      if (!rows.length) { tooltip.hidden = true; return; }
+      const lines = rows.map((row) => {
+        const isp = ISPS.find((item) => item.key === row.isp);
+        const point = row.point;
+        const value = point.total > 0 && point.fail === point.total
+          ? "失败"
+          : typeof point.avg_ms === "number" ? `${Math.round(point.avg_ms)} ms` : "无采样";
+        return `<div><span style="color:${isp.color}">●</span> ${isp.name} ${value}</div>`;
+      }).join("");
+      tooltip.innerHTML = `<div class="tooltip-title">${hoverTimeText(state.hover.timeMs)}</div>${lines}`;
+      tooltip.hidden = false;
+    } else {
+      tooltip.hidden = true;
+      return;
+    }
+    const width = canvas.clientWidth || 720;
+    const left = clamp((state.spikeHover ? state.spikeHover.x : state.hover.x) + 12, 8, Math.max(8, width - 200));
+    tooltip.style.left = `${left}px`;
+    tooltip.style.top = "8px";
   }
 
   function labelSpikes(clusters, gap, limit) {
@@ -546,5 +700,5 @@
     return mode === "full" ? fullScale(visible) : typicalScale(visible);
   }
 
-  window.J16Chart = { mount, scaleFor, timeTicks, labelSpikes, clusterSpikes };
+  window.J16Chart = { mount, scaleFor, timeTicks, labelSpikes, clusterSpikes, findNearestPoint };
 })();
