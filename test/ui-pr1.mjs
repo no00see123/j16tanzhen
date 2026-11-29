@@ -18,16 +18,23 @@ vm.createContext(sandbox);
 vm.runInContext(chartCode, sandbox);
 const { scaleFor, findNearestPoint, clusterSpikes } = sandbox.J16Chart;
 
-// Chart data fidelity: axis still starts at 0, linear, no smoothing.
+// Chart data fidelity: auto-centred linear axis (PR2: min is no longer
+// forced to 0 — the pooled fixture still starts at 0 only because the
+// mobile body sits near 0; see test/chart-readability.mjs for the
+// stable-only 160-250 case). Display smoothing is allowed only as a
+// 3-point centred moving average that never touches stored values,
+// tooltips, spike labels or scale inputs.
 const typical = scaleFor({
   telecom: Array.from({ length: 80 }, (_, i) => 190 + (i % 5) * 8).concat([1829, 2369]),
   unicom: Array.from({ length: 80 }, (_, i) => 205 + (i % 5) * 8),
   mobile: Array.from({ length: 80 }, (_, i) => 16 + (i % 4) * 4),
 }, "typical");
-assert(typical.min === 0, "typical axis must still start at 0");
+assert(typical.min === 0 && typical.max === 300, `pooled auto-centred axis should be 0-300, got ${typical.min}-${typical.max}`);
 assert(typical.max < 600, "typical axis must not be stretched by spikes");
-assert(!/smooth|interpolat|bezier|quadratic/i.test(chartCode), "chart must not smooth or interpolate");
+assert(!/interpolat|bezier|quadratic/i.test(chartCode), "chart must not interpolate or spline");
 assert(!/Math\.log\(/.test(chartCode), "chart must not use a log scale");
+assert(typeof sandbox.J16Chart.smoothSeries === "function", "smoothing must be an exported, testable function");
+assert(typeof sandbox.J16Chart.yTicks === "function", "y ticks must be an exported, testable function");
 
 // Nearest-bucket lookup returns the exact stored value, nothing averaged.
 const t0 = Date.parse("2026-11-29T12:00:00.000Z");
@@ -65,5 +72,35 @@ assert(chartCode.includes("drawCrosshair"), "chart needs a crosshair");
 for (const cls of [".chart-tooltip", ".chips", ".chip", ".current-values", ".chart-legend", ".backtrace-details", ".chart-guide"]) {
   assert(cssCode.includes(cls), `missing CSS ${cls}`);
 }
+
+// PR2 hierarchy smoke test (source-level; app.js needs a DOM to run).
+// Card order: header -> chart -> route -> interconnect -> purity -> footer.
+const cardReturn = appCode.slice(appCode.indexOf("return `<article class=\"card\">"));
+assert(cardReturn.indexOf("${chart}") < cardReturn.indexOf("${route}"), "chart must come before route");
+assert(cardReturn.indexOf("${route}") < cardReturn.indexOf("${interconnect}"), "route must come before interconnect");
+assert(cardReturn.indexOf("${interconnect}") < cardReturn.indexOf("${purity}"), "interconnect must come before purity");
+assert(cardReturn.indexOf("${purity}") < cardReturn.indexOf("${footer}"), "purity must come before the supporting footer");
+const cardFn = appCode.slice(appCode.indexOf("function machineCard"), appCode.indexOf("function showsIp"));
+assert(!cardFn.includes('<p class="hint">${esc(roleHint(role))}</p>'), "the per-card role hint paragraph is gone (it lives in the add-machine form)");
+// Primary numbers are the biggest on the card: 28-32px in CSS.
+assert(/\.cv-num\s*\{[^}]*font-size:\s*clamp\(28px/.test(cssCode), "current-value numbers must be 28-32px");
+// Admin sits below the cards, collapsed by default; drafts still captured.
+const panel = appCode.slice(appCode.indexOf("function renderPanel"), appCode.indexOf("function adminHtml"));
+assert(panel.indexOf("${body(data)}") < panel.indexOf("${adminHtml(data)}"), "cards must render before admin");
+assert(appCode.includes('<details class="card admin">'), "admin must be a collapsed <details>");
+assert(appCode.includes("captureDraft"), "draft capture must survive the admin move");
+// Table view: latency columns first.
+const thead = appCode.slice(appCode.indexOf("<thead><tr><th>机器</th>"));
+assert(thead.indexOf("电信") < thead.indexOf("回程"), "table latency columns must come before route");
+assert(thead.indexOf("回程") < thead.indexOf("纯净度"), "table route must come before purity");
+assert(thead.indexOf("最后更新") < thead.indexOf("公网 IP"), "table supporting columns come last");
+// Relay IP must never leak: footer and table gate IP/ITDOG on role.
+assert(appCode.includes("showsIp(role)"), "IP display must be role-gated");
+// Chart guide states the display-only smoothing rule.
+assert(appCode.includes("3 点平均轻微平滑"), "guide must state the 3-point display smoothing");
+assert(!appCode.includes("没有做平滑"), "the old no-smoothing guide sentence must be gone");
+// Route exception chips + backtrace table completeness.
+assert(appCode.includes("exception-chip"), "timeout exceptions must be amber/red chips");
+assert(appCode.includes("exception-row"), "timeout rows in the backtrace table must be tinted");
 
 console.log("ui-pr1 tests passed");

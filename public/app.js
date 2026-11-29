@@ -336,7 +336,6 @@ function renderPanel(data) {
         </div>
       </header>
       <p class="hint">延迟是到目标主机端口的 TCP 连接耗时，不是 ICMP。时间按本机时区显示。没有采样的时段留空，不会画成 0 ms。探针超过 ${Math.round(data.offline_after_seconds / 60)} 分钟未上报记为离线。失败率由失败次数除以总次数。</p>
-      ${adminHtml(data)}
       <div class="legend" style="margin: 0.75rem 0">
         ${ISPS.map((isp) => `<span style="--swatch:${isp.color}">${isp.name}</span>`).join("")}
         <span class="meta">${esc(targetLine)}</span>
@@ -344,9 +343,10 @@ function renderPanel(data) {
       <details class="chart-guide">
         <summary>怎么看图</summary>
         <p class="hint">三条线在同一张图上。时间刻度在图下，横轴只覆盖已有采样，最长 3 天。纵轴按常见延迟，尖峰标在顶边。点「完整纵轴」看全部高度。滚轮缩放，拖动平移，下方时间条选区间，双击回到全部。阴影是新加坡时间 19:00–23:00。</p>
-        <p class="hint">把鼠标移到图上（手机上点一下图），会显示该时刻三网的真实数值；点顶边的尖峰标记，会显示该尖峰的时间、运营商和真实数值。曲线是 5 分钟桶平均值，没有做平滑。</p>
+        <p class="hint">把鼠标移到图上（手机上点一下图），会显示该时刻三网的真实数值；点顶边的尖峰标记，会显示该尖峰的时间、运营商和真实数值。曲线经过 3 点平均轻微平滑，便于看清趋势；鼠标悬停 / 点按显示的是该时刻三网的真实 5 分钟桶数值，尖峰标记显示真实尖峰值。</p>
       </details>
       ${body(data)}
+      ${adminHtml(data)}
     </div>`;
   if (view !== "table") {
     for (const machine of data.machines) {
@@ -361,8 +361,8 @@ function adminHtml(data) {
   const machine = draft?.machine;
   const values = targetValues(data);
   return `
-    <section class="card admin">
-      <h2>机器和探测目标</h2>
+    <details class="card admin">
+      <summary>机器和探测目标</summary>
       <p class="error">${esc(formError)}</p>
       <form id="add-machine">
         <fieldset class="role-field">
@@ -413,7 +413,7 @@ function adminHtml(data) {
         </div>
         <div class="actions"><button class="primary" type="submit">保存目标</button></div>
       </form>
-    </section>`;
+    </details>`;
 }
 
 function installHtml(machine) {
@@ -599,7 +599,7 @@ function latestMs(machine, key) {
 function currentValuesHtml(machine) {
   const parts = ISPS.map((isp) => {
     const value = latestMs(machine, isp.key);
-    return `<span class="current-value" style="--swatch:${isp.color}">${isp.name} ${value == null ? "无采样" : esc(value)}</span>`;
+    return `<span class="current-value" style="--swatch:${isp.color}"><span class="cv-label">${isp.name}</span><span class="cv-num">${value == null ? "无采样" : esc(value)}</span></span>`;
   }).join("");
   return `<p class="current-values">${parts}</p>`;
 }
@@ -609,24 +609,34 @@ function machineCard(machine) {
   const role = machine.role || "direct";
   const chart = `
     <div class="chart-host" data-chart="${esc(machine.id)}"></div>`;
-  const inventory = inventoryHtml(machine);
   const purity = showsPurity(role) ? purityHtml(machine) : "";
   const route = showsRoute(role) ? routeHtml(machine) : "";
   const interconnect = showsInterconnect(role) ? interconnectHtml(machine) : "";
   const head = `
       <div class="card-head">
         <div class="card-title">
-          <h2>${esc(machine.name)} <span class="meta">${esc(roleName(role))}</span></h2>
+          <h2>${esc(machine.name)} <span class="role-chip">${esc(roleName(role))}</span></h2>
           ${currentValuesHtml(machine)}
         </div>
-        <p class="meta">失败率 ${esc(failRate(machine))} · 最后更新 ${esc(localTime(machine.last_seen_at))}</p>
-      </div>
-      <p class="hint">${esc(roleHint(role))}</p>
-      <div class="notes">${notes.map((note) => `<span class="note ${note.kind}">${esc(note.text)}</span>`).join("")}</div>
-      <p class="meta">${machineMeta(machine)}</p>
-      <p class="row-actions">${itdogHtml(machine)} <button type="button" data-pause="${esc(machine.id)}" data-paused="${machine.probe_paused ? "1" : "0"}">${machine.probe_paused ? "继续探测" : "暂停探测"}</button> <button type="button" data-delete="${esc(machine.id)}" data-name="${esc(machine.name)}">删除</button></p>
-      ${installHtml(machine)}`;
-  return `<article class="card">${head}${inventory}${purity}${chart}${route}${interconnect}</article>`;
+        <div class="notes">${notes.map((note) => `<span class="note ${note.kind}">${esc(note.text)}</span>`).join("")}</div>
+      </div>`;
+  // Supporting footer: IP + ITDOG (never for a relay), failure rate, last
+  // update, inventory line + edit, pause/delete, install command.
+  const footerMeta = showsIp(role)
+    ? `${machineMeta(machine)} · ${itdogHtml(machine)} · 失败率 ${esc(failRate(machine))} · 最后更新 ${esc(localTime(machine.last_seen_at))}`
+    : `失败率 ${esc(failRate(machine))} · 最后更新 ${esc(localTime(machine.last_seen_at))}`;
+  const footer = `
+      <footer class="card-footer">
+        <p class="meta footer-meta">${footerMeta}</p>
+        ${inventoryHtml(machine)}
+        <p class="row-actions"><button type="button" data-pause="${esc(machine.id)}" data-paused="${machine.probe_paused ? "1" : "0"}">${machine.probe_paused ? "继续探测" : "暂停探测"}</button> <button type="button" data-delete="${esc(machine.id)}" data-name="${esc(machine.name)}">删除</button></p>
+        ${installHtml(machine)}
+      </footer>`;
+  return `<article class="card">${head}${chart}${route}${interconnect}${purity}${footer}</article>`;
+}
+
+function showsIp(role) {
+  return role !== "relay";
 }
 
 function showsPurity(role) {
@@ -646,7 +656,7 @@ function interconnectHtml(machine) {
   if (!info || info.pending) {
     return `<section class="interconnect"><h3>国际互联</h3><p class="hint">等待第一次国际互联探测。</p></section>`;
   }
-  const row = info.regions.map((region) => `<span>${esc(region.label)} ${esc(region.text)}</span>`).join("");
+  const row = info.regions.map((region) => `<span class="chip">${esc(region.label)} ${esc(region.text)}</span>`).join("");
   const windows = info.daypart_labels?.length ? `<p class="meta">已测时段：${esc(info.daypart_labels.join("、"))}</p>` : "";
   const hint = info.hint ? `<p class="hint">${esc(info.hint)}</p>` : "";
   return `<section class="interconnect"><h3>国际互联</h3><p class="interconnect-row">${row}</p>${windows}${hint}</section>`;
@@ -655,21 +665,27 @@ function interconnectHtml(machine) {
 function backtraceSummary(rows) {
   const good = rows.filter((row) => /优质线路/.test(row.result || "")).length;
   const exceptions = rows.filter((row) => /超时|失败|无结果/.test(row.result || ""));
-  const exceptionText = exceptions.length
-    ? `，异常：${exceptions.map((row) => `${row.city}${ispName(row.isp)} ${row.result}`).join("、")}`
-    : good < rows.length
-      ? `，其余 ${rows.length - good} 条见下表`
-      : "";
-  return `${good}/${rows.length} 优质${exceptionText}`;
+  // Exception rows get their own chips on the summary line (see routeHtml),
+  // so they are not double-reported here.
+  const rest = !exceptions.length && good < rows.length
+    ? `，其余 ${rows.length - good} 条见下表`
+    : "";
+  return `${good}/${rows.length} 优质${rest}`;
+}
+
+function backtraceExceptions(rows) {
+  return rows.filter((row) => /超时|失败|无结果/.test(row.result || ""));
 }
 
 function routeHtml(machine) {
   const report = machine.backtrace;
   if (report && Array.isArray(report.rows) && report.rows.length) {
     const rows = orderedBacktrace(report.rows).map((row) => `
-      <tr><td>${esc(row.city)}</td><td>${esc(ispName(row.isp))}</td><td>${esc(row.ip)}</td><td>${esc(row.result)}</td></tr>`).join("");
+      <tr${/超时|失败|无结果/.test(row.result || "") ? ' class="exception-row"' : ""}><td>${esc(row.city)}</td><td>${esc(ispName(row.isp))}</td><td>${esc(row.ip)}</td><td>${esc(row.result)}</td></tr>`).join("");
+    const exceptions = backtraceExceptions(report.rows);
+    const exceptionChips = exceptions.map((row) => `<span class="chip exception-chip">⚠ ${esc(row.city)}${esc(ispName(row.isp))} ${esc(row.result)}</span>`).join("");
     return `<section class="route"><h3>回程</h3>
-      <p class="backtrace-summary">${esc(backtraceSummary(report.rows))} · ${esc(localTime(report.sampled_at))}</p>
+      <p class="backtrace-summary"><span class="chip verdict-chip">${esc(backtraceSummary(report.rows))}</span> · ${esc(localTime(report.sampled_at))}${exceptionChips ? ` ${exceptionChips}` : ""}</p>
       <details class="backtrace-details"><summary>全部 ${report.rows.length} 行回程</summary>
       <table class="backtrace-table"><thead><tr><th>地区</th><th>运营商</th><th>目标</th><th>回程</th></tr></thead><tbody>${rows}</tbody></table>
       </details></section>`;
@@ -733,18 +749,21 @@ function roleHint(role) {
 function overviewTable(data) {
   const rows = data.machines
     .map((machine) => {
-      const cells = ISPS.map((isp) => `<td>${esc(latestText(machine.series[isp.key] || []))}</td>`).join("");
+      const cells = ISPS.map((isp) => `<td class="lat-cell" style="--swatch:${isp.color}">${esc(latestText(machine.series[isp.key] || []))}</td>`).join("");
       const role = machine.role || "direct";
       const purityCell = showsPurity(role) ? esc(purityText(machine)) : "—";
       const lineCell = showsRoute(role) ? esc(lineSummary(machine)) : "—";
       const interconnectCell = esc(interconnectSummary(machine));
-      return `<tr><td>${esc(machine.name)}${installHtml(machine)}</td><td>${esc(roleName(role))}</td><td>${esc(machine.public_ipv4 || "—")}<div>${itdogHtml(machine)}</div></td><td>${purityCell}</td><td>${lineCell}</td><td>${interconnectCell}</td><td>${esc(statusText(machine))}</td>${cells}<td>${esc(failRate(machine))}</td><td>${esc(localTime(machine.last_seen_at))}</td></tr>`;
+      const ipCell = showsIp(role)
+        ? `${esc(machine.public_ipv4 || "—")}<div>${itdogHtml(machine)}</div>`
+        : "—";
+      return `<tr><td>${esc(machine.name)} <span class="role-chip">${esc(roleName(role))}</span>${installHtml(machine)}</td>${cells}<td>${lineCell}</td><td>${interconnectCell}</td><td>${purityCell}</td><td>${esc(statusText(machine))}</td><td>${esc(failRate(machine))}</td><td>${esc(localTime(machine.last_seen_at))}</td><td>${ipCell}</td></tr>`;
     })
     .join("");
   return `
     <div class="card" style="overflow:auto">
       <table>
-        <thead><tr><th>机器</th><th>角色</th><th>公网 IP</th><th>纯净度</th><th>线路</th><th>国际互联</th><th>状态</th><th>电信</th><th>联通</th><th>移动</th><th>失败率</th><th>最后更新</th></tr></thead>
+        <thead><tr><th>机器</th><th>电信</th><th>联通</th><th>移动</th><th>回程</th><th>国际互联</th><th>纯净度</th><th>状态</th><th>失败率</th><th>最后更新</th><th>公网 IP</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>`;
@@ -764,7 +783,11 @@ function itdogHtml(machine) {
 
 function purityHtml(machine) {
   const lines = purityLines(machine);
-  return `<div class="purity"><h3>纯净度</h3><div class="chips">${lines.map((line) => `<span class="chip">${esc(line)}</span>`).join("")}</div></div>`;
+  const score = (machine.purity || {}).fraud_score;
+  return `<div class="purity"><span class="section-label">纯净度</span><div class="chips">${lines.map((line) => {
+    const risky = score != null && score > 75 && line.startsWith("分数 ");
+    return `<span class="chip${risky ? " exception-chip" : ""}">${esc(line)}</span>`;
+  }).join("")}</div></div>`;
 }
 
 function purityText(machine) {
