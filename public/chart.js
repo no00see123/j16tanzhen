@@ -31,7 +31,7 @@
       }
     }
     const summary = document.createElement("p");
-    summary.className = "lane-summary";
+    summary.className = "axis-note";
     const tools = document.createElement("div");
     tools.className = "chart-tools";
     const scaleButton = document.createElement("button");
@@ -42,7 +42,7 @@
     canvas.className = "stock-chart";
     const legend = document.createElement("div");
     legend.className = "chart-legend";
-    legend.innerHTML = '<span class="evening-key"><span class="evening-swatch"></span>阴影：新加坡时间 19:00–23:00 晚高峰</span><span class="ruler-key">下方时间条：蓝段是当前显示区间，拖动蓝段或两端可改区间</span>';
+    legend.innerHTML = '<span class="evening-key"><span class="evening-swatch"></span>阴影 19:00–23:00 晚高峰</span><span class="ruler-key">下方时间条：蓝段是当前区间，拖动可改区间</span>';
     const tooltip = document.createElement("div");
     tooltip.className = "chart-tooltip";
     tooltip.hidden = true;
@@ -226,19 +226,13 @@
     };
     const visible = visiblePoints(state);
     const scale = state.fullScale ? fullScale(visible) : typicalScale(visible);
-    if (scale) {
-      for (const isp of ISPS) {
-        const points = visible.filter((item) => item.isp === isp.key).map((item) => item.point);
-        if (scale.series[isp.key]) scale.series[isp.key].eveningDelta = eveningDeltaFor(points);
-      }
-    }
     ctx.fillStyle = "#16181d";
     ctx.fillRect(layout.padL, layout.plotTop, width - layout.padL - layout.padR, layout.plotBottom - layout.plotTop);
     if (!scale) {
       ctx.fillStyle = "#8a8f9c";
       ctx.fillText("还没有可画的延迟", layout.padL + 8, (layout.plotTop + layout.plotBottom) / 2);
       drawRuler(ctx, layout, state);
-      const emptySummary = canvas.parentElement.querySelector(".lane-summary");
+      const emptySummary = canvas.parentElement.querySelector(".axis-note");
       if (emptySummary) emptySummary.textContent = "还没有可画的延迟";
       return;
     }
@@ -247,21 +241,14 @@
     const xOf = (iso) => layout.padL + ((Date.parse(iso) - state.viewFrom) / (state.viewTo - state.viewFrom)) * (width - layout.padL - layout.padR);
     const bucketMs = state.data.bucket_seconds * 1000;
     drawYAxis(ctx, layout, scale, yOf);
-    const captions = [];
+    // No per-ISP text caption here (PR3): centre, jitter, spikes and the
+    // evening delta are already readable from the top numbers, the chart,
+    // the spike markers and the tooltip. Only the axis range stays, below.
     const spikes = [];
     state.smoothed = {};
     for (const isp of ISPS) {
       const points = visible.filter((item) => item.isp === isp.key).map((item) => item.point);
       const local = scale.series[isp.key];
-      const spikeCount = points.filter((point) => typeof point.avg_ms === "number" && isOffScale(point.avg_ms, scale)).length;
-      let caption = local
-        ? `${isp.name} 约 ${Math.round(local.center)} ms · 抖动 ±${Math.round(local.jitter)} ms`
-        : `${isp.name} 无采样`;
-      if (local && typeof local.eveningDelta === "number") {
-        caption += ` · 晚高峰 ${local.eveningDelta >= 0 ? "+" : ""}${local.eveningDelta} ms`;
-      }
-      if (spikeCount) caption += ` · 尖峰 ${spikeCount}`;
-      captions.push(caption);
       const smoothed = smoothSeries(points, bucketMs, state.fullScale ? null : scale.max);
       state.smoothed[isp.key] = new Map();
       points.forEach((point, index) => {
@@ -298,10 +285,10 @@
     drawCrosshair(ctx, layout, state, scale, yOf, xOf);
     drawTimeAxis(ctx, layout, state);
     drawRuler(ctx, layout, state);
-    const summary = canvas.parentElement.querySelector(".lane-summary");
+    const summary = canvas.parentElement.querySelector(".axis-note");
     if (summary) {
       const mode = state.fullScale ? "完整" : "常见";
-      summary.textContent = `${captions.join(" · ")} · 纵轴 ${Math.round(scale.min)}-${Math.round(scale.max)} ${mode}`;
+      summary.textContent = `纵轴 ${Math.round(scale.min)}-${Math.round(scale.max)} · ${mode}`;
     }
   }
 

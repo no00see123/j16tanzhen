@@ -234,10 +234,12 @@ h1 { font-size: var(--text-h1); line-height: 1.2; margin: 0; }
 .scale-toggle { color: var(--muted); min-height: 32px; }
 button.scale-toggle[aria-pressed="true"] { background: var(--accent-bg); color: var(--accent-strong); border-color: var(--accent); }
 .stock-chart { width: 100%; display: block; touch-action: none; cursor: crosshair; }
-.lane-summary {
+/* Axis caption only (PR3): the per-ISP centre/jitter/spike text is gone —
+   that info lives in the top numbers, the chart and the tooltip. */
+.axis-note {
   margin: 0.2rem 0 0;
-  color: var(--muted);
-  font-size: 13px;
+  color: var(--faint);
+  font-size: 12px;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
@@ -280,6 +282,24 @@ button.scale-toggle[aria-pressed="true"] { background: var(--accent-bg); color: 
 .backtrace-table tr.exception-row td { color: var(--warn); }
 .route ol { margin: 0.2rem 0 0.7rem; padding-left: 1.2rem; font-size: 13px; color: var(--muted); }
 .interconnect-row { display: flex; flex-wrap: wrap; gap: 0.35rem 0.5rem; margin: 0.15rem 0; }
+/* Interconnect bars: fastest first; bar length encodes the ms value.
+   Fastest region's bar is green, the rest quiet; a failed region is red text, no bar. */
+.ic-bars { display: flex; flex-direction: column; gap: 6px; margin: 6px 0 2px; }
+.ic-row { display: flex; align-items: center; gap: 10px; }
+.ic-label { width: 3.2rem; flex: none; font-size: 13px; color: var(--text-2); }
+.ic-track { flex: 1; height: 8px; background: var(--muted-bg); border-radius: var(--radius-pill); overflow: hidden; }
+.ic-fill { display: block; height: 100%; background: var(--accent-strong); border-radius: var(--radius-pill); }
+.ic-row.fastest .ic-fill { background: var(--ok); }
+.ic-row.failed .ic-track { background: transparent; }
+.ic-val { width: 4.5rem; flex: none; text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 13px; color: var(--text-2); }
+.ic-row.failed .ic-val { color: var(--bad); }
+.ic-foot { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: center; margin-top: 8px; }
+.daypart-dots { display: flex; flex-wrap: wrap; gap: 0.35rem 0.9rem; }
+.daypart-dot { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 12px; color: var(--faint); }
+.daypart-dot .dot { width: 8px; height: 8px; border-radius: 50%; border: 1px solid var(--muted); background: transparent; }
+.daypart-dot.measured { color: var(--muted); }
+.daypart-dot.measured .dot { background: var(--accent-strong); border-color: var(--accent-strong); }
+.ic-hint-badge { font-size: 12px; font-weight: 600; color: var(--warn); background: var(--warn-bg); border: 1px solid transparent; border-radius: var(--radius-md); padding: 2px 8px; white-space: nowrap; }
 
 /* --- Chips: quiet by default; only an exception is loud --- */
 .chips { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0; }
@@ -293,8 +313,23 @@ button.scale-toggle[aria-pressed="true"] { background: var(--accent-bg); color: 
   color: var(--text-2);
   white-space: nowrap;
 }
-.purity { display: flex; flex-wrap: wrap; gap: 0.35rem 0.6rem; align-items: center; }
+.purity { display: flex; flex-wrap: wrap; gap: 0.75rem 1rem; align-items: center; }
 .purity .chip { font-size: 12px; font-weight: 400; color: var(--muted); }
+/* Score dial: 64px ring, number + band inside, ring coloured by band.
+   A 0-100 rating is a gauge — appropriate here, unlike latency. */
+.purity-dial { position: relative; width: 64px; height: 64px; flex: none; }
+.purity-dial svg { display: block; }
+.purity-score {
+  position: absolute; left: 0; right: 0; top: 22px; text-align: center;
+  font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+  font-size: 20px; font-weight: 700; line-height: 1; color: var(--band, var(--text));
+}
+/* Verdict word, large and band-coloured, right next to the dial: good vs
+   bad must read in under a second, no IPpure lookup needed. */
+.purity-verdict { display: flex; flex-direction: column; gap: 2px; }
+.purity-band { font-size: 18px; font-weight: 700; line-height: 1.2; color: var(--band, var(--text)); white-space: nowrap; }
+.purity-note { font-size: 11px; color: var(--faint); white-space: nowrap; }
+.purity-facts { display: flex; flex-wrap: wrap; gap: 0.4rem; min-width: 0; }
 .verdict-chip { font-weight: 600; color: var(--text-2); }
 .exception-chip { color: var(--warn); background: var(--warn-bg); border-color: transparent; font-weight: 600; }
 .chip.exception-chip { color: var(--warn); background: var(--warn-bg); }
@@ -314,8 +349,30 @@ button.scale-toggle[aria-pressed="true"] { background: var(--accent-bg); color: 
   margin-top: 0.4rem;
 }
 .inventory { margin: 0.35rem 0 0.15rem; }
-.inventory-line { margin: 0.15rem 0 0.35rem; color: var(--faint); font-size: 12px; }
 .inventory .hint { font-size: 12px; color: var(--faint); }
+/* Inventory visual, top tier left-to-right: plan name (identity) | price
+   (big monthly number) | renewal countdown (big days number). Specs are
+   small and quiet underneath. */
+.inv-visual { display: flex; flex-wrap: wrap; gap: 0.5rem 1.75rem; align-items: flex-start; }
+.inv-id { min-width: 0; flex: 1 1 12rem; }
+.inv-plan { display: block; font-size: 17px; font-weight: 700; line-height: 1.3; color: var(--text); word-break: break-word; }
+.inv-price { display: flex; align-items: baseline; gap: 0.25rem; flex: none; }
+.inv-price-num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 26px; font-weight: 700; line-height: 1.1; color: var(--text); }
+.inv-price-unit { font-size: 13px; color: var(--muted); }
+.inv-price-note { font-size: 12px; color: var(--faint); margin-left: 0.35rem; }
+.inv-countdown { display: flex; align-items: baseline; gap: 0.35rem; flex: none; }
+.inv-days { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 26px; font-weight: 700; line-height: 1.1; }
+.inv-countdown.ok .inv-days { color: var(--text-2); }
+.inv-countdown.soon .inv-days { color: var(--warn); }
+.inv-countdown.expired .inv-days { color: var(--bad); }
+.inv-days-unit { font-size: 13px; color: var(--muted); }
+.inv-countdown.soon .inv-days-unit { color: var(--warn); }
+.inv-countdown.expired .inv-days-unit { color: var(--bad); }
+.inv-exp-date { font-size: 12px; color: var(--faint); }
+.inv-specs { display: flex; flex-wrap: wrap; gap: 0.35rem 1.25rem; margin-top: 6px; }
+.inv-spec { display: inline-flex; gap: 0.35rem; align-items: baseline; font-size: 12px; }
+.inv-spec-label { color: var(--faint); }
+.inv-spec-value { color: var(--muted); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .inventory-edit summary { cursor: pointer; width: fit-content; color: var(--muted); font-size: 12px; }
 .row-actions { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; margin: 0.5rem 0 0; }
 .row-actions button { min-height: 32px; font-size: 12px; color: var(--muted); background: transparent; border-color: var(--line); }

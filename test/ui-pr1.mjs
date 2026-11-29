@@ -56,7 +56,8 @@ assert(appCode.includes("currentValuesHtml"), "header must show current values")
 assert(appCode.includes("latestMs"), "header values come from the latest bucket");
 assert(appCode.includes("backtraceSummary"), "backtrace must show a summary first");
 assert(appCode.includes("全部 ${report.rows.length} 行回程"), "full backtrace table stays available");
-assert(appCode.includes('class="chips"'), "purity must be chips, not a bullet list");
+assert(appCode.includes("purity-dial"), "purity must be a score dial, not a text list");
+assert(appCode.includes("purityBandColor"), "dial colour must follow the score band");
 assert(!appCode.includes("<ul>"), "purity bullet list must be gone");
 assert(count(appCode, "三条线在同一张图上") === 1, "chart guide must appear once, not per machine card");
 assert(appCode.includes('class="chart-guide"'), "guide lives at the top of the panel");
@@ -87,7 +88,7 @@ assert(/\.cv-num\s*\{[^}]*font-size:\s*clamp\(28px/.test(cssCode), "current-valu
 // Admin sits below the cards, collapsed by default; drafts still captured.
 const panel = appCode.slice(appCode.indexOf("function renderPanel"), appCode.indexOf("function adminHtml"));
 assert(panel.indexOf("${body(data)}") < panel.indexOf("${adminHtml(data)}"), "cards must render before admin");
-assert(appCode.includes('<details class="card admin">'), "admin must be a collapsed <details>");
+assert(appCode.includes('<details class="card admin" ${adminOpen ? "open" : ""}>'), "admin must be a <details>, collapsed by default (adminOpen false) and opened by the top button");
 assert(appCode.includes("captureDraft"), "draft capture must survive the admin move");
 // Table view: latency columns first.
 const thead = appCode.slice(appCode.indexOf("<thead><tr><th>机器</th>"));
@@ -102,5 +103,27 @@ assert(!appCode.includes("没有做平滑"), "the old no-smoothing guide sentenc
 // Route exception chips + backtrace table completeness.
 assert(appCode.includes("exception-chip"), "timeout exceptions must be amber/red chips");
 assert(appCode.includes("exception-row"), "timeout rows in the backtrace table must be tinted");
+
+// PR3: lane-summary text is gone — only a tiny axis-range caption remains.
+// The per-ISP centre/jitter/spike/evening sentence must not come back.
+assert(!chartCode.includes("captions.join"), "lane-summary caption join must be gone");
+assert(!chartCode.includes("lane-summary"), "lane-summary element must be gone");
+assert(chartCode.includes('className = "axis-note"'), "only a tiny axis-note caption may remain");
+assert(chartCode.includes("纵轴 ${Math.round(scale.min)}"), "axis note states the axis range");
+assert(appCode.includes("purity-dial") && appCode.includes("purity-score"), "purity dial shows the number inside the ring");
+assert(appCode.includes("purity-verdict") && appCode.includes("purity-band"), "verdict word sits next to the dial, band-coloured, so good vs bad reads instantly");
+assert(appCode.includes("daysLeft"), "inventory renewal must be a days-left countdown");
+assert(appCode.includes("inv-plan") && appCode.includes("inv-countdown") && appCode.includes("inv-price"), "inventory top tier: plan name + renewal countdown + price");
+assert(appCode.includes("inv-specs"), "CPU/memory/traffic stay as small specs below the top tier");
+assert(appCode.includes("ic-row") && appCode.includes("ic-fill"), "interconnect must be bars, not text chips");
+assert(appCode.includes("daypart-dot"), "interconnect must show measured dayparts as dots");
+assert(appCode.includes("ic-hint-badge"), "evening-vs-late hint is a small badge, not a paragraph");
+assert(appCode.includes('id="add-machine-top"'), "add-machine button must be in the top toolbar");
+assert(appCode.includes("adminOpen"), "admin open state must survive the 60s refresh");
+// Purity/interconnect/inventory still carry every field (visual, not dropped).
+assert(appCode.includes("purityLines"), "purity fields still come from purityLines");
+assert(appCode.includes("ASN ${"), "purity must still show ASN");
+assert(appCode.includes("monthly_equivalent"), "annual fee must still show its monthly equivalent");
+assert(appCode.includes("expires_on"), "inventory must still show the expiry date");
 
 console.log("ui-pr1 tests passed");

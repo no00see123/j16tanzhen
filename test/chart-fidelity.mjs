@@ -130,8 +130,10 @@ const failedPts = [
 assert(findNearestPoint(failedPts, Date.parse(at(1)), 450000)?.fail === 5,
   "tooltip lookup must still return the failed bucket");
 
-// 7. Paint-level: the lane summary states the axis range + mode and the
-//    evening delta, next to raw centres — via the mock-DOM mount harness.
+// 7. Paint-level: the axis note states ONLY the axis range + mode —
+//    via the mock-DOM mount harness. (Evening delta is still computed from
+//    raw buckets and asserted in §5; it is visible in the chart shading,
+//    not restated as a sentence.)
 const texts = [];
 const ctx = {
   font: "", fillStyle: "", strokeStyle: "", textAlign: "left", textBaseline: "alphabetic",
@@ -153,7 +155,7 @@ function element(className) {
       const queue = [...this.children];
       while (queue.length) {
         const node = queue.shift();
-        if (selector === ".lane-summary" && node.className === "lane-summary") return node;
+        if (selector === ".axis-note" && node.className === "axis-note") return node;
         queue.push(...(node.children || []));
       }
       return null;
@@ -172,12 +174,16 @@ sandbox.J16Chart.mount(host, {
     mobile: low.concat(lowBumps).map((avg, index) => ({ t: new Date(Date.parse(fromIso) + index * 300000).toISOString(), avg_ms: avg, total: 1, fail: 0 })),
   },
 }, { from: "2026-11-25T18:40:00.000Z", now: "2026-11-28T18:40:00.000Z", bucket_seconds: 300 });
-const summary = host.querySelector(".lane-summary");
+const summary = host.querySelector(".axis-note");
 // Mount fixture: unicom is stable+12 with no spikes, so the shared body
 // tops out at 234 ms and the axis is 0-290 (same formula, different data).
-assert(summary && /纵轴 0-290 常见/.test(summary.textContent),
-  `lane summary must state range + mode, got: ${summary?.textContent}`);
-assert(/抖动 ±\d+ ms/.test(summary.textContent), "lane summary must state jitter per ISP");
+// PR3: the axis note is ONLY the range + mode. Centre, jitter, spikes and
+// the evening delta must NOT be re-stated as text — they are already in
+// the top numbers, the chart, the spike markers and the tooltip.
+assert(summary && /^纵轴 0-290 · 常见$/.test(summary.textContent),
+  `axis note must be only range + mode, got: ${summary?.textContent}`);
+assert(!/抖动|晚高峰|尖峰|电信|联通|移动/.test(summary.textContent),
+  "axis note must not restate per-ISP centre/jitter/spike/evening text");
 
 // Evening-delta mount: telecom evening buckets +40 ms vs rest.
 const host2 = element("chart-host");
@@ -191,8 +197,8 @@ sandbox.J16Chart.mount(host2, {
   id: "machine-2",
   series: { telecom: dayPts, unicom: dayPts.map((p) => ({ ...p, avg_ms: 210 })), mobile: [] },
 }, { from: "2026-11-26T00:00:00.000Z", now: "2026-11-29T00:00:00.000Z", bucket_seconds: 300 });
-const summary2 = host2.querySelector(".lane-summary");
-assert(summary2 && /晚高峰 \+40 ms/.test(summary2.textContent),
-  `lane summary must show the evening delta, got: ${summary2?.textContent}`);
+const summary2 = host2.querySelector(".axis-note");
+assert(summary2 && /^纵轴 \d+-\d+ · 常见$/.test(summary2.textContent),
+  `axis note must stay range-only even with an evening delta, got: ${summary2?.textContent}`);
 
 console.log("chart fidelity: raw preserved, spikes true, scale linear, labels match");
