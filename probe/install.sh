@@ -201,6 +201,8 @@ PY
   fi
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+# curl|bash reads stdin, so BASH_SOURCE is unset. Defaulting it to $0 lets
+# main run under set -u; a sourced file still has a different path.
+if [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
   main "$@"
 fi

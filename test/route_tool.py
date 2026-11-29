@@ -104,6 +104,32 @@ class InstallScriptTest(unittest.TestCase):
             result.stderr,
         )
 
+    def test_piped_stdin_reaches_main_and_source_does_not(self):
+        script = ROOT / "probe" / "install.sh"
+        piped = subprocess.run(
+            ["bash", "-c", 'cat "$1" | bash -s -- --help', "bash", str(script)],
+            text=True,
+            capture_output=True,
+        )
+        self.assertNotIn("BASH_SOURCE", piped.stderr)
+        self.assertNotIn("unbound variable", piped.stderr)
+        self.assertIn("未知参数", piped.stderr)
+        self.assertNotEqual(piped.returncode, 0)
+
+        direct = subprocess.run(["bash", str(script)], text=True, capture_output=True)
+        self.assertIn("用法:", direct.stderr)
+        self.assertNotIn("unbound variable", direct.stderr)
+
+        sourced = subprocess.run(
+            ["bash", "-c", 'source "$1"; echo SOURCED_OK', "bash", str(script)],
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(sourced.returncode, 0)
+        self.assertIn("SOURCED_OK", sourced.stdout)
+        self.assertNotIn("用法:", sourced.stderr)
+        self.assertNotIn("未知参数", sourced.stderr)
+
     def test_purity_display_keeps_score_and_drops_postal_timezone_region(self):
         app = (ROOT / "public" / "app.js").read_text(encoding="utf-8")
         fn = app.split("function purityLines", 1)[1].split("function purityBand", 1)[0]
