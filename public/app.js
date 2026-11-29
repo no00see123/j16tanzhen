@@ -341,6 +341,11 @@ function renderPanel(data) {
         ${ISPS.map((isp) => `<span style="--swatch:${isp.color}">${isp.name}</span>`).join("")}
         <span class="meta">${esc(targetLine)}</span>
       </div>
+      <details class="chart-guide">
+        <summary>怎么看图</summary>
+        <p class="hint">三条线在同一张图上。时间刻度在图下，横轴只覆盖已有采样，最长 3 天。纵轴按常见延迟，尖峰标在顶边。点「完整纵轴」看全部高度。滚轮缩放，拖动平移，下方时间条选区间，双击回到全部。阴影是新加坡时间 19:00–23:00。</p>
+        <p class="hint">把鼠标移到图上（手机上点一下图），会显示该时刻三网的真实数值；点顶边的尖峰标记，会显示该尖峰的时间、运营商和真实数值。曲线是 5 分钟桶平均值，没有做平滑。</p>
+      </details>
       ${body(data)}
     </div>`;
   if (view !== "table") {
@@ -582,19 +587,38 @@ function interconnectSummary(machine) {
   return (info.regions || []).map((region) => `${region.label} ${region.text}`).join(" · ");
 }
 
+function latestMs(machine, key) {
+  const series = machine.series[key] || [];
+  if (!series.length) return null;
+  const last = series[series.length - 1];
+  if (last.total > 0 && last.fail === last.total) return "失败";
+  if (last.avg_ms == null) return null;
+  return `${Math.round(last.avg_ms)} ms`;
+}
+
+function currentValuesHtml(machine) {
+  const parts = ISPS.map((isp) => {
+    const value = latestMs(machine, isp.key);
+    return `<span class="current-value" style="--swatch:${isp.color}">${isp.name} ${value == null ? "无采样" : esc(value)}</span>`;
+  }).join("");
+  return `<p class="current-values">${parts}</p>`;
+}
+
 function machineCard(machine) {
   const notes = machineNotes(machine);
   const role = machine.role || "direct";
   const chart = `
-    <p class="hint">三条线在同一张图上。时间刻度在图下，横轴只覆盖已有采样，最长 3 天。纵轴按常见延迟，尖峰标在顶边。点「完整纵轴」看全部高度。滚轮缩放，拖动平移，下方时间条选区间，双击回到全部。阴影是新加坡时间 19:00–23:00。</p>
     <div class="chart-host" data-chart="${esc(machine.id)}"></div>`;
   const inventory = inventoryHtml(machine);
-  const purity = showsPurity(role) ? `<p>${purityHtml(machine)}</p>` : "";
+  const purity = showsPurity(role) ? purityHtml(machine) : "";
   const route = showsRoute(role) ? routeHtml(machine) : "";
   const interconnect = showsInterconnect(role) ? interconnectHtml(machine) : "";
   const head = `
       <div class="card-head">
-        <h2>${esc(machine.name)} <span class="meta">${esc(roleName(role))}</span></h2>
+        <div class="card-title">
+          <h2>${esc(machine.name)} <span class="meta">${esc(roleName(role))}</span></h2>
+          ${currentValuesHtml(machine)}
+        </div>
         <p class="meta">失败率 ${esc(failRate(machine))} · 最后更新 ${esc(localTime(machine.last_seen_at))}</p>
       </div>
       <p class="hint">${esc(roleHint(role))}</p>
@@ -628,14 +652,27 @@ function interconnectHtml(machine) {
   return `<section class="interconnect"><h3>国际互联</h3><p class="interconnect-row">${row}</p>${windows}${hint}</section>`;
 }
 
+function backtraceSummary(rows) {
+  const good = rows.filter((row) => /优质线路/.test(row.result || "")).length;
+  const exceptions = rows.filter((row) => /超时|失败|无结果/.test(row.result || ""));
+  const exceptionText = exceptions.length
+    ? `，异常：${exceptions.map((row) => `${row.city}${ispName(row.isp)} ${row.result}`).join("、")}`
+    : good < rows.length
+      ? `，其余 ${rows.length - good} 条见下表`
+      : "";
+  return `${good}/${rows.length} 优质${exceptionText}`;
+}
+
 function routeHtml(machine) {
   const report = machine.backtrace;
   if (report && Array.isArray(report.rows) && report.rows.length) {
     const rows = orderedBacktrace(report.rows).map((row) => `
       <tr><td>${esc(row.city)}</td><td>${esc(ispName(row.isp))}</td><td>${esc(row.ip)}</td><td>${esc(row.result)}</td></tr>`).join("");
     return `<section class="route"><h3>回程</h3>
+      <p class="backtrace-summary">${esc(backtraceSummary(report.rows))} · ${esc(localTime(report.sampled_at))}</p>
+      <details class="backtrace-details"><summary>全部 ${report.rows.length} 行回程</summary>
       <table class="backtrace-table"><thead><tr><th>地区</th><th>运营商</th><th>目标</th><th>回程</th></tr></thead><tbody>${rows}</tbody></table>
-      <p class="meta">${esc(localTime(report.sampled_at))}</p></section>`;
+      </details></section>`;
   }
   const routes = ISPS.map((isp) => ({ isp, sample: machine.routes?.[isp.key] })).filter((item) => item.sample);
   if (!routes.length) {
@@ -727,7 +764,7 @@ function itdogHtml(machine) {
 
 function purityHtml(machine) {
   const lines = purityLines(machine);
-  return `<div class="purity"><h3>纯净度</h3><ul>${lines.map((line) => `<li>${esc(line)}</li>`).join("")}</ul></div>`;
+  return `<div class="purity"><h3>纯净度</h3><div class="chips">${lines.map((line) => `<span class="chip">${esc(line)}</span>`).join("")}</div></div>`;
 }
 
 function purityText(machine) {
