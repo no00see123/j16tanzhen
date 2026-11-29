@@ -6,7 +6,7 @@ const sandbox = { window: {}, console };
 sandbox.window = sandbox;
 vm.createContext(sandbox);
 vm.runInContext(code, sandbox);
-const { scaleFor, timeTicks, labelSpikes } = sandbox.J16Chart;
+const { scaleFor, timeTicks, labelSpikes, yTicks } = sandbox.J16Chart;
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -23,13 +23,40 @@ const typical = scaleFor({
   mobile: low.concat(lowBumps),
 }, "typical");
 
-assert(typical.min === 0, "axis starts at 0");
+// Auto-centred, linear, shared axis — NOT anchored at 0. The pooled fixture
+// still starts at 0 only because the mobile body sits near 0; a high body
+// must lift the axis off 0 (that is the fix for the empty-space complaint).
+assert(typical.min === 0, "pooled axis still starts at 0 when a body is near 0");
+assert(typical.max === 300, `pooled typical max should be 300, got ${typical.max}`);
 assert(typical.max <= 600, `typical max ${typical.max} still stretches toward the spike`);
 assert(typical.max >= 220, `typical max ${typical.max} leaves no room around 200 ms`);
 assert(200 / typical.max >= 0.3, `200 ms is only ${(200 / typical.max).toFixed(2)} of the axis`);
 assert(20 / typical.max >= 0.03, "the low line has no visible height");
 assert(spikes.every((value) => value > typical.max), "peaks must stay above the typical axis");
 assert(lowBumps.every((value) => value > typical.max), "low-series bumps must be top spikes, not bottom labels");
+
+const stableOnly = scaleFor({ telecom: stable.concat(spikes) }, "typical");
+assert(stableOnly.min === 160 && stableOnly.max === 250,
+  `stable-only axis should centre on its body, got ${stableOnly.min}-${stableOnly.max}`);
+assert(stableOnly.min > 0, "a high body must lift the axis off 0");
+
+const lowOnly = scaleFor({ mobile: low.concat(lowBumps) }, "typical");
+assert(lowOnly.min === 0 && lowOnly.max === 60,
+  `low-only axis should be 0-60, got ${lowOnly.min}-${lowOnly.max}`);
+
+// Linearity + labels: 5 evenly spaced ticks, values are the scale's own.
+const yTickValues = yTicks(typical);
+assert(yTickValues.length === 5, `expected 5 y ticks, got ${yTickValues.length}`);
+assert(Math.abs(yTickValues[0] - typical.min) <= 5 && Math.abs(yTickValues[4] - typical.max) <= 5,
+  "ticks must span the axis (labels rounded to nearest 5 ms)");
+for (let i = 1; i < yTickValues.length; i++) {
+  assert(Math.abs((yTickValues[i] - yTickValues[i - 1]) - (yTickValues[1] - yTickValues[0])) <= 5,
+    "y ticks must be evenly spaced (linear scale)");
+}
+// Body occupies a sane fraction of the plot (neither squashed nor filling it).
+assert((237 - 16) / (typical.max - typical.min) >= 0.35 &&
+       (237 - 16) / (typical.max - typical.min) <= 0.8,
+  "body should occupy 35-80% of plot height");
 
 const noisy = stable.slice(0, 56).concat(Array.from({ length: 24 }, () => 1900));
 const noisyScale = scaleFor({ telecom: noisy, unicom: stable, mobile: low }, "typical");
@@ -79,6 +106,8 @@ const ctx = {
   closePath() {},
   strokeText() {},
   fillText(text, x, y) { texts.push({ text: String(text), x, y, align: ctx.textAlign }); },
+  save() {},
+  restore() {},
   measureText(text) { return { width: String(text).length * 7 }; },
 };
 function element(className) {
@@ -138,4 +167,4 @@ assert(valueLabels.length > 0 && valueLabels.length <= 4, `spike value labels ${
 assert(valueLabels.every((item) => item.y < 30), "spike values must stay in the top gutter");
 assert(!texts.some((item) => Number(item.text) >= 300 && item.y > 180), "latency numbers must not cover the time axis");
 
-console.log(`typical max ${Math.round(typical.max)}; noisy max ${Math.round(noisyScale.max)}; ticks ${ticks.length}; labels ${labels.length}; painted time ${timeLabels.length}`);
+console.log(`typical ${typical.min}-${typical.max}; stable ${stableOnly.min}-${stableOnly.max}; low ${lowOnly.min}-${lowOnly.max}; noisy max ${Math.round(noisyScale.max)}; yTicks ${yTickValues.join(",")}; ticks ${ticks.length}; labels ${labels.length}; painted time ${timeLabels.length}`);

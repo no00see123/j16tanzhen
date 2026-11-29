@@ -1,13 +1,13 @@
 (function () {
   const ISPS = [
-    { key: "telecom", name: "电信", color: "#1d6fbf" },
-    { key: "unicom", name: "联通", color: "#d4522a" },
-    { key: "mobile", name: "移动", color: "#1f8a4c" },
+    { key: "telecom", name: "电信", color: "#1d6fbf", line: "#5ea3e8" },
+    { key: "unicom", name: "联通", color: "#d4522a", line: "#f08a5e" },
+    { key: "mobile", name: "移动", color: "#1f8a4c", line: "#4cc07e" },
   ];
   const SGT = 8 * 60 * 60 * 1000;
   const views = new Map();
-  const PLOT_TOP = 22;
-  const PLOT_BOTTOM = 196;
+  const PLOT_TOP = 24;
+  const PLOT_BOTTOM = 244;
   const AXIS_H = 22;
   const RULER_H = 32;
   const CANVAS_H = PLOT_BOTTOM + AXIS_H + RULER_H;
@@ -226,10 +226,16 @@
     };
     const visible = visiblePoints(state);
     const scale = state.fullScale ? fullScale(visible) : typicalScale(visible);
-    ctx.fillStyle = "#f8fafc";
+    if (scale) {
+      for (const isp of ISPS) {
+        const points = visible.filter((item) => item.isp === isp.key).map((item) => item.point);
+        if (scale.series[isp.key]) scale.series[isp.key].eveningDelta = eveningDeltaFor(points);
+      }
+    }
+    ctx.fillStyle = "#16181d";
     ctx.fillRect(layout.padL, layout.plotTop, width - layout.padL - layout.padR, layout.plotBottom - layout.plotTop);
     if (!scale) {
-      ctx.fillStyle = "#5d6b7a";
+      ctx.fillStyle = "#8a8f9c";
       ctx.fillText("还没有可画的延迟", layout.padL + 8, (layout.plotTop + layout.plotBottom) / 2);
       drawRuler(ctx, layout, state);
       const emptySummary = canvas.parentElement.querySelector(".lane-summary");
@@ -243,39 +249,40 @@
     drawYAxis(ctx, layout, scale, yOf);
     const captions = [];
     const spikes = [];
+    state.smoothed = {};
     for (const isp of ISPS) {
       const points = visible.filter((item) => item.isp === isp.key).map((item) => item.point);
       const local = scale.series[isp.key];
       const spikeCount = points.filter((point) => typeof point.avg_ms === "number" && isOffScale(point.avg_ms, scale)).length;
-      captions.push(local
-        ? `${isp.name} 约 ${Math.round(local.center)} ms${spikeCount ? ` 尖峰 ${spikeCount}` : ""}`
-        : `${isp.name} 无采样`);
-      ctx.strokeStyle = isp.color;
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      let drawing = false;
-      let previous = null;
-      for (const point of points) {
-        if (typeof point.avg_ms !== "number" || isOffScale(point.avg_ms, scale)) {
-          drawing = false;
-          previous = null;
-          continue;
-        }
-        const x = xOf(point.t);
-        const y = yOf(point.avg_ms);
-        const gap = previous && Date.parse(point.t) - Date.parse(previous.t) > bucketMs * 1.5;
-        if (!drawing || gap) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-        drawing = true;
-        previous = point;
+      let caption = local
+        ? `${isp.name} 约 ${Math.round(local.center)} ms · 抖动 ±${Math.round(local.jitter)} ms`
+        : `${isp.name} 无采样`;
+      if (local && typeof local.eveningDelta === "number") {
+        caption += ` · 晚高峰 ${local.eveningDelta >= 0 ? "+" : ""}${local.eveningDelta} ms`;
       }
-      ctx.stroke();
+      if (spikeCount) caption += ` · 尖峰 ${spikeCount}`;
+      captions.push(caption);
+      const smoothed = smoothSeries(points, bucketMs, state.fullScale ? null : scale.max);
+      state.smoothed[isp.key] = new Map();
+      points.forEach((point, index) => {
+        if (smoothed[index] != null) state.smoothed[isp.key].set(point.t, smoothed[index]);
+      });
+      // Jitter band (half-IQR around the smoothed line), then faint raw
+      // polyline, then the smoothed centre line. No area fill.
+      if (local) drawBand(ctx, points, smoothed, local.jitter, xOf, yOf, isp.line, bucketMs);
+      strokeSegments(ctx, segmentsFor(points, (point) => {
+        if (!isDrawable(point, scale)) return null;
+        return yOf(point.avg_ms);
+      }, bucketMs, xOf), { color: isp.line, width: 1, alpha: 0.30 });
+      strokeSegments(ctx, segmentsFor(points, (_point, index) => (
+        smoothed[index] == null ? null : yOf(smoothed[index])
+      ), bucketMs, xOf), { color: isp.line, width: 1.8, alpha: 1 });
       for (const point of points) {
         const x = xOf(point.t);
         if (typeof point.avg_ms === "number" && isOffScale(point.avg_ms, scale)) {
-          spikes.push({ x, value: point.avg_ms, color: isp.color, isp: isp.key, t: point.t });
+          spikes.push({ x, value: point.avg_ms, color: isp.line, isp: isp.key, t: point.t });
         } else if (point.total > 0 && point.fail === point.total) {
-          ctx.strokeStyle = isp.color;
+          ctx.strokeStyle = isp.line;
           ctx.lineWidth = 1.5;
           ctx.beginPath();
           ctx.moveTo(x, layout.plotBottom - 7);
@@ -345,7 +352,7 @@
     ctx.font = "11px Segoe UI, PingFang SC, Noto Sans SC, Microsoft YaHei, sans-serif";
     ctx.textAlign = "center";
     ctx.lineWidth = 3;
-    ctx.strokeStyle = "#f8fafc";
+    ctx.strokeStyle = "#16181d";
     ctx.lineJoin = "round";
     for (const label of labels) {
       const text = String(Math.round(label.value));
@@ -359,11 +366,11 @@
   }
 
   function drawYAxis(ctx, layout, scale, yOf) {
-    const ticks = [scale.max, scale.min + (scale.max - scale.min) / 2, scale.min];
+    const ticks = yTicks(scale);
     ctx.font = "12px Segoe UI, PingFang SC, Noto Sans SC, Microsoft YaHei, sans-serif";
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
-    ctx.strokeStyle = "#e7edf3";
+    ctx.strokeStyle = "rgba(204, 204, 220, 0.08)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (const tick of ticks) {
@@ -372,7 +379,7 @@
       ctx.lineTo(layout.width - layout.padR, y);
     }
     ctx.stroke();
-    ctx.fillStyle = "#5d6b7a";
+    ctx.fillStyle = "#8a8f9c";
     for (const tick of ticks) {
       ctx.fillText(String(Math.round(tick)), layout.padL - 6, yOf(tick));
     }
@@ -402,7 +409,7 @@
     const plotW = layout.width - layout.padL - layout.padR;
     const ticks = timeTicks(state.viewFrom, state.viewTo, plotW);
     ctx.font = "11px Segoe UI, PingFang SC, Noto Sans SC, Microsoft YaHei, sans-serif";
-    ctx.fillStyle = "#5d6b7a";
+    ctx.fillStyle = "#8a8f9c";
     ctx.textBaseline = "alphabetic";
     let lastRight = layout.padL;
     for (const t of ticks) {
@@ -423,17 +430,17 @@
   function drawRuler(ctx, layout, state) {
     const top = layout.rulerTop + 6;
     const plotW = layout.width - layout.padL - layout.padR;
-    ctx.fillStyle = "#e7edf3";
+    ctx.fillStyle = "rgba(204, 204, 220, 0.12)";
     ctx.fillRect(layout.padL, top, plotW, 10);
     const full = state.fullTo - state.fullFrom || 1;
     const x0 = layout.padL + ((state.viewFrom - state.fullFrom) / full) * plotW;
     const x1 = layout.padL + ((state.viewTo - state.fullFrom) / full) * plotW;
-    ctx.fillStyle = "rgba(29, 111, 191, 0.35)";
+    ctx.fillStyle = "rgba(94, 163, 232, 0.45)";
     ctx.fillRect(x0, top, Math.max(2, x1 - x0), 10);
     const zoomed = state.viewFrom > state.fullFrom + 1000 || state.viewTo < state.fullTo - 1000;
     if (!zoomed) return;
     ctx.font = "11px Segoe UI, PingFang SC, Noto Sans SC, Microsoft YaHei, sans-serif";
-    ctx.fillStyle = "#5d6b7a";
+    ctx.fillStyle = "#8a8f9c";
     ctx.textAlign = "left";
     ctx.fillText(shortTime(state.fullFrom), layout.padL, layout.height - 2);
     ctx.textAlign = "right";
@@ -468,27 +475,41 @@
       .sort((a, b) => a - b);
   }
 
+  function floor10(value) { return Math.floor(value / 10) * 10; }
+  function ceil10(value) { return Math.ceil(value / 10) * 10; }
+
+  // Auto-centred linear shared axis (chart-design §2): per-ISP body from a
+  // Tukey fence capped at median*2.5, shared range = body span + padding,
+  // min span 48 ms, lo floored to 10 ms and clamped at 0, hi ceiled to 10 ms.
+  // Raw values only; smoothing never feeds the scale.
   function typicalScale(visible) {
     const series = {};
-    const bodies = [];
-    const centers = [];
+    let rawLo = Infinity;
+    let rawHi = -Infinity;
     for (const isp of ISPS) {
       const values = valuesFor(visible, isp.key);
       if (!values.length) continue;
       const center = quantile(values, 0.5);
       const q1 = quantile(values, 0.25);
       const q3 = quantile(values, 0.75);
-      const upper = q3 <= center * 3 ? q3 : center * 2.2;
-      const body = Math.max(upper, center + 24, 48);
-      series[isp.key] = { center, jitter: Math.max((q3 - q1) / 2, 1), max: body };
-      bodies.push(body);
-      centers.push(center);
+      const iqr = q3 - q1;
+      const upperFence = q3 + 1.5 * iqr;
+      const inFence = values.filter((value) => value <= upperFence);
+      const bodyHi = Math.min(inFence[inFence.length - 1], center * 2.5);
+      const lowerFence = q1 - 1.5 * iqr;
+      const bodyLo = values.find((value) => value >= lowerFence);
+      series[isp.key] = { center, jitter: Math.max(iqr / 2, 1), max: bodyHi, eveningDelta: null };
+      rawLo = Math.min(rawLo, bodyLo);
+      rawHi = Math.max(rawHi, bodyHi);
     }
-    if (!centers.length) return null;
-    const anchor = Math.max(...centers);
-    let max = Math.min(Math.max(...bodies), anchor * 2.5);
-    max = Math.max(max, anchor * 1.25, 48);
-    return { min: 0, max, series, mode: "typical" };
+    if (!Number.isFinite(rawLo)) return null;
+    const bodySpan = rawHi - rawLo;
+    const bodyMid = (rawLo + rawHi) / 2;
+    const pad = Math.max(0.25 * bodySpan, 24);
+    const span = Math.max(bodySpan + 2 * pad, 48);
+    const lo = Math.max(0, floor10(bodyMid - span / 2));
+    const hi = ceil10(bodyMid + span / 2);
+    return { min: lo, max: hi, series, mode: "typical" };
   }
 
   function fullScale(visible) {
@@ -501,16 +522,160 @@
       any = true;
       const center = quantile(values, 0.5);
       const peak = values[values.length - 1];
-      series[isp.key] = { center, jitter: Math.max((quantile(values, 0.75) - quantile(values, 0.25)) / 2, 1), max: peak };
+      series[isp.key] = { center, jitter: Math.max((quantile(values, 0.75) - quantile(values, 0.25)) / 2, 1), max: peak, eveningDelta: null };
       max = Math.max(max, peak);
     }
     if (!any) return null;
-    return { min: 0, max: Math.max(max * 1.05, 48), series, mode: "full" };
+    return { min: 0, max: Math.max(ceil10(max * 1.05), 48), series, mode: "full" };
   }
 
   function isOffScale(value, scale) {
     if (!scale || scale.mode === "full") return false;
     return value > scale.max;
+  }
+
+  // 5 Y ticks, evenly spaced lo..hi inclusive, each rounded to the nearest
+  // 5 ms. The label IS the tick value: gridlines are drawn at yOf(label).
+  function yTicks(scale) {
+    if (!scale) return [];
+    const step = (scale.max - scale.min) / 4;
+    const ticks = [];
+    for (let i = 0; i < 5; i += 1) ticks.push(Math.round((scale.min + i * step) / 5) * 5);
+    return ticks;
+  }
+
+  function toMs(t) { return typeof t === "number" ? t : Date.parse(t); }
+
+  // A bucket is drawable when it has a numeric average, is not a whole-bucket
+  // failure, and (in typical mode) is not off-scale. Gaps stay gaps.
+  function isDrawable(point, scale) {
+    if (!point || typeof point.avg_ms !== "number") return false;
+    if (point.total > 0 && point.fail === point.total) return false;
+    return !isOffScale(point.avg_ms, scale);
+  }
+
+  // Display-only 3-point centred moving average (chart-design §3). Returns
+  // one entry per input point: the smoothed value, or null where the line
+  // must break (gap, missing/failed bucket, off-scale spike). A spike value
+  // never enters a neighbour's mean. Stored values, tooltips, spike labels
+  // and scale inputs are never smoothed.
+  function smoothSeries(points, bucketMs, maxInScale) {
+    const out = new Array(points.length).fill(null);
+    const usable = (point) => {
+      if (!point || typeof point.avg_ms !== "number") return false;
+      if (point.total > 0 && point.fail === point.total) return false;
+      if (typeof maxInScale === "number" && point.avg_ms > maxInScale) return false;
+      return true;
+    };
+    let i = 0;
+    while (i < points.length) {
+      if (!usable(points[i])) { i += 1; continue; }
+      let j = i;
+      while (j + 1 < points.length && usable(points[j + 1])
+        && toMs(points[j + 1].t) - toMs(points[j].t) <= bucketMs * 1.5) j += 1;
+      for (let k = i; k <= j; k += 1) {
+        let sum = 0;
+        let n = 0;
+        for (const m of [k - 1, k, k + 1]) {
+          if (m >= i && m <= j) { sum += points[m].avg_ms; n += 1; }
+        }
+        out[k] = sum / n;
+      }
+      i = j + 1;
+    }
+    return out;
+  }
+
+  // Split time-ordered points into drawable segments of [x, y] pairs.
+  // valueFn(point, index) returns a y (or null to break). A new segment
+  // starts after a null and after a time gap > 1.5 buckets from the
+  // previous drawn point.
+  function segmentsFor(points, valueFn, bucketMs, xOf) {
+    const segments = [];
+    let current = null;
+    let previous = null;
+    points.forEach((point, index) => {
+      const y = valueFn(point, index);
+      const gap = previous && toMs(point.t) - toMs(previous.t) > bucketMs * 1.5;
+      if (y == null || gap) {
+        current = null;
+        if (y == null) { previous = null; return; }
+      }
+      if (!current) { current = []; segments.push(current); }
+      current.push([xOf(point.t), y]);
+      previous = point;
+    });
+    return segments;
+  }
+
+  function strokeSegments(ctx, segments, { color, width, alpha }) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    for (const segment of segments) {
+      if (!segment.length) continue;
+      ctx.beginPath();
+      segment.forEach(([x, y], index) => {
+        if (index === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function hexA(hex, alpha) {
+    const n = parseInt(hex.slice(1), 16);
+    return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+  }
+
+  // Constant half-IQR band around the smoothed line, ISP colour at 0.08.
+  // Segments follow the same breaks as the smoothed line (nulls and gaps).
+  function drawBand(ctx, points, smoothed, jitter, xOf, yOf, color, bucketMs) {
+    const segments = segmentsFor(points, (_point, index) => (
+      smoothed[index] == null ? null : smoothed[index]
+    ), bucketMs, (point) => point);
+    ctx.save();
+    ctx.fillStyle = hexA(color, 0.08);
+    for (const segment of segments) {
+      if (!segment.length) continue;
+      ctx.beginPath();
+      segment.forEach(([point, value], index) => {
+        const x = xOf(point.t);
+        const y = yOf(value + jitter);
+        if (index === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      for (let index = segment.length - 1; index >= 0; index -= 1) {
+        const [point, value] = segment[index];
+        ctx.lineTo(xOf(point.t), yOf(value - jitter));
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // Evening delta: median of SGT 19:00-23:00 buckets minus median of the
+  // rest, per ISP, from raw buckets. Null when either side has < 6 buckets
+  // or |delta| < 10 ms (no claim without data).
+  function eveningDeltaFor(points) {
+    const evening = [];
+    const rest = [];
+    for (const point of points) {
+      if (typeof point.avg_ms !== "number") continue;
+      if (point.total > 0 && point.fail === point.total) continue;
+      const hour = new Date(Date.parse(point.t) + SGT).getUTCHours();
+      (hour >= 19 && hour < 23 ? evening : rest).push(point.avg_ms);
+    }
+    if (evening.length < 6 || rest.length < 6) return null;
+    evening.sort((a, b) => a - b);
+    rest.sort((a, b) => a - b);
+    const delta = Math.round(quantile(evening, 0.5) - quantile(rest, 0.5));
+    return Math.abs(delta) >= 10 ? delta : null;
   }
 
   function clusterSpikes(spikes, gap) {
@@ -583,7 +748,7 @@
   function drawCrosshair(ctx, layout, state, scale, yOf, xOf) {
     if (!state.hover) return;
     const hx = clamp(state.hover.x, layout.padL, layout.width - layout.padR);
-    ctx.strokeStyle = "rgba(27, 36, 48, 0.45)";
+    ctx.strokeStyle = "rgba(242, 243, 245, 0.45)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(hx, layout.plotTop);
@@ -594,7 +759,7 @@
       if (!point || typeof point.avg_ms !== "number") continue;
       const isp = ISPS.find((item) => item.key === row.isp);
       const y = isOffScale(point.avg_ms, scale) ? layout.plotTop : yOf(point.avg_ms);
-      ctx.fillStyle = isp.color;
+      ctx.fillStyle = isp.line;
       ctx.beginPath();
       ctx.arc(xOf(point.t), y, 3.5, 0, Math.PI * 2);
       ctx.fill();
@@ -617,10 +782,18 @@
       const lines = rows.map((row) => {
         const isp = ISPS.find((item) => item.key === row.isp);
         const point = row.point;
-        const value = point.total > 0 && point.fail === point.total
-          ? "失败"
-          : typeof point.avg_ms === "number" ? `${Math.round(point.avg_ms)} ms` : "无采样";
-        return `<div><span style="color:${isp.color}">●</span> ${isp.name} ${value}</div>`;
+        if (point.total > 0 && point.fail === point.total) {
+          return `<div><span style="color:${isp.color}">●</span> ${isp.name} 失败</div>`;
+        }
+        if (typeof point.avg_ms !== "number") {
+          return `<div><span style="color:${isp.color}">●</span> ${isp.name} 无采样</div>`;
+        }
+        const value = `${Math.round(point.avg_ms)} ms`;
+        const smoothed = state.smoothed?.[row.isp]?.get(point.t);
+        const suffix = typeof smoothed === "number" && Math.abs(smoothed - point.avg_ms) >= 2
+          ? ` <span style="color:#8a8f9c">（平滑 ${Math.round(smoothed)} ms）</span>`
+          : "";
+        return `<div><span style="color:${isp.color}">●</span> ${isp.name} ${value}${suffix}</div>`;
       }).join("");
       tooltip.innerHTML = `<div class="tooltip-title">${hoverTimeText(state.hover.timeMs)}</div>${lines}`;
       tooltip.hidden = false;
@@ -700,5 +873,5 @@
     return mode === "full" ? fullScale(visible) : typicalScale(visible);
   }
 
-  window.J16Chart = { mount, scaleFor, timeTicks, labelSpikes, clusterSpikes, findNearestPoint };
+  window.J16Chart = { mount, scaleFor, timeTicks, labelSpikes, clusterSpikes, findNearestPoint, smoothSeries, yTicks, eveningDeltaFor };
 })();
