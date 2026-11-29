@@ -23,6 +23,7 @@ let draft = null;
 let skipCapture = false;
 let openInstalls = new Set();
 let openInstallFor = null;
+let openInventory = new Set();
 
 document.addEventListener("click", (event) => {
   const button = event.target.closest("button");
@@ -77,6 +78,9 @@ document.addEventListener("submit", (event) => {
   } else if (form.id === "targets") {
     event.preventDefault();
     saveTargets(form);
+  } else if (form.classList.contains("inventory-form")) {
+    event.preventDefault();
+    saveInventory(form);
   }
 });
 
@@ -129,6 +133,7 @@ async function logout() {
 
 async function addMachine(form) {
   formError = "";
+  captureDraft();
   const result = await api("/api/admin/machines", {
     method: "POST",
     body: JSON.stringify({
@@ -136,6 +141,7 @@ async function addMachine(form) {
       public_ipv4: form.public_ipv4.value,
       check_port: form.check_port.value,
       role: form.role.value,
+      ...inventoryPayload(form),
     }),
   });
   if (!result.response.ok) {
@@ -145,7 +151,7 @@ async function addMachine(form) {
     return;
   }
   openInstallFor = result.data.id;
-  if (draft) draft.machine = { name: "", public_ipv4: "", check_port: "443", role: "direct" };
+  if (draft) draft.machine = blankMachineDraft();
   formError = "";
   skipCapture = true;
   refresh();
@@ -245,7 +251,7 @@ function stopPolling() {
 
 function adminBusy() {
   const el = document.activeElement;
-  return Boolean(el && el.closest && el.closest("#add-machine, #targets, .install-box"));
+  return Boolean(el && el.closest && el.closest("#add-machine, #targets, .install-box, .inventory-form"));
 }
 
 function captureDraft() {
@@ -259,6 +265,7 @@ function captureDraft() {
           public_ipv4: machine.public_ipv4.value,
           check_port: machine.check_port.value,
           role: machine.querySelector('input[name="role"]:checked')?.value || "direct",
+          ...inventoryPayload(machine),
         }
       : null,
     targets: targets
@@ -268,7 +275,11 @@ function captureDraft() {
         }]))
       : null,
     ingress: targets?.dataset.ingress || "",
+    inventoryEdits: Object.fromEntries(
+      [...document.querySelectorAll(".inventory-form")].map((form) => [form.dataset.machine, inventoryPayload(form)]),
+    ),
   };
+  openInventory = new Set([...document.querySelectorAll(".inventory-edit[open]")].map((el) => el.dataset.machine));
 }
 
 async function api(path, options = {}) {
@@ -374,6 +385,8 @@ function adminHtml(data) {
             <input id="machine-port" name="check_port" inputmode="numeric" value="${esc(machine?.check_port || "443")}" />
           </div>
         </div>
+        <p class="hint">套餐、配置、费用和到期日可以先留空，以后再填。留空不会影响延迟、回程或纯净度。</p>
+        ${inventoryFields(machine, "add")}
         <div class="actions"><button class="primary" type="submit">添加机器</button></div>
       </form>
       <form id="targets" data-ingress="${esc(draft?.ingress || detectIngress(values))}">
@@ -443,15 +456,142 @@ function body(data) {
   return `<div class="stack">${data.machines.map((machine) => machineCard(machine)).join("")}</div>`;
 }
 
+function blankMachineDraft() {
+  return {
+    name: "",
+    public_ipv4: "",
+    check_port: "443",
+    role: "direct",
+    plan_name: "",
+    cpu: "",
+    memory: "",
+    traffic: "",
+    expires_on: "",
+    fee_amount: "",
+    fee_period: "",
+  };
+}
+
+function inventoryPayload(source) {
+  const read = (name) => {
+    if (source?.elements?.[name]) return source.elements[name].value;
+    return source?.[name] ?? "";
+  };
+  return {
+    plan_name: read("plan_name"),
+    cpu: read("cpu"),
+    memory: read("memory"),
+    traffic: read("traffic"),
+    expires_on: read("expires_on"),
+    fee_amount: read("fee_amount"),
+    fee_period: read("fee_period"),
+  };
+}
+
+function inventoryFields(values, prefix) {
+  const data = values || {};
+  const id = (name) => `${prefix}-${name}`;
+  const period = data.fee_period || "";
+  return `
+    <div class="grid-3 inventory-fields">
+      <div>
+        <label for="${id("plan")}">套餐名称</label>
+        <input id="${id("plan")}" name="plan_name" maxlength="80" placeholder="例如 DMIT LAX.AS3.EB.TINY" value="${esc(data.plan_name || "")}" />
+      </div>
+      <div>
+        <label for="${id("cpu")}">CPU 与核数</label>
+        <input id="${id("cpu")}" name="cpu" maxlength="60" placeholder="例如 EPYC 2 核" value="${esc(data.cpu || "")}" />
+      </div>
+      <div>
+        <label for="${id("memory")}">内存</label>
+        <input id="${id("memory")}" name="memory" maxlength="40" placeholder="例如 1 GB" value="${esc(data.memory || "")}" />
+      </div>
+      <div>
+        <label for="${id("traffic")}">每月流量</label>
+        <input id="${id("traffic")}" name="traffic" maxlength="40" placeholder="例如 1000 GB" value="${esc(data.traffic || "")}" />
+      </div>
+      <div>
+        <label for="${id("expires")}">到期日</label>
+        <input id="${id("expires")}" name="expires_on" type="date" value="${esc(data.expires_on || "")}" />
+      </div>
+      <div>
+        <label for="${id("fee")}">费用</label>
+        <input id="${id("fee")}" name="fee_amount" inputmode="decimal" placeholder="金额" value="${esc(data.fee_amount ?? "")}" />
+        <label for="${id("period")}">计费周期</label>
+        <select id="${id("period")}" name="fee_period">
+          <option value="" ${period === "" ? "selected" : ""}>未填</option>
+          <option value="month" ${period === "month" ? "selected" : ""}>每月</option>
+          <option value="year" ${period === "year" ? "selected" : ""}>每年</option>
+        </select>
+      </div>
+    </div>`;
+}
+
+function inventoryHtml(machine) {
+  const saved = machine.inventory || {};
+  const edited = draft?.inventoryEdits?.[machine.id];
+  const values = edited || {
+    plan_name: saved.plan_name || "",
+    cpu: saved.cpu || "",
+    memory: saved.memory || "",
+    traffic: saved.traffic || "",
+    expires_on: saved.expires_on || "",
+    fee_amount: saved.fee_amount == null ? "" : String(saved.fee_amount),
+    fee_period: saved.fee_period || "",
+  };
+  const lines = Array.isArray(saved.lines) ? saved.lines : [];
+  const open = openInventory.has(machine.id);
+  return `
+    <section class="inventory">
+      ${lines.length ? `<p class="inventory-line">${esc(lines.join(" · "))}</p>` : `<p class="hint">套餐信息还没填。不影响延迟、回程和纯净度。</p>`}
+      <details class="inventory-edit" data-machine="${esc(machine.id)}" ${open ? "open" : ""}>
+        <summary>${lines.length ? "修改套餐" : "填写套餐"}</summary>
+        <form class="inventory-form" data-machine="${esc(machine.id)}">
+          ${inventoryFields(values, `inv-${machine.id}`)}
+          <div class="actions"><button class="primary" type="submit">保存套餐</button></div>
+        </form>
+      </details>
+    </section>`;
+}
+
+async function saveInventory(form) {
+  formError = "";
+  captureDraft();
+  const id = form.dataset.machine;
+  const result = await api(`/api/admin/machines/${id}`, {
+    method: "PUT",
+    body: JSON.stringify(inventoryPayload(form)),
+  });
+  if (!result.response.ok) {
+    formError = errorText(result.data.error);
+    captureDraft();
+    refresh();
+    return;
+  }
+  if (draft?.inventoryEdits) delete draft.inventoryEdits[id];
+  openInventory.delete(id);
+  formError = "";
+  skipCapture = true;
+  refresh();
+}
+
+function interconnectSummary(machine) {
+  if (!showsInterconnect(machine.role || "direct")) return "—";
+  const info = machine.interconnect;
+  if (!info || info.pending) return "等待第一次国际互联探测";
+  return (info.regions || []).map((region) => `${region.label} ${region.text}`).join(" · ");
+}
+
 function machineCard(machine) {
   const notes = machineNotes(machine);
   const role = machine.role || "direct";
   const chart = `
     <p class="hint">三条线在同一张图上。时间刻度在图下，横轴只覆盖已有采样，最长 3 天。纵轴按常见延迟，尖峰标在顶边。点「完整纵轴」看全部高度。滚轮缩放，拖动平移，下方时间条选区间，双击回到全部。阴影是新加坡时间 19:00–23:00。</p>
     <div class="chart-host" data-chart="${esc(machine.id)}"></div>`;
+  const inventory = inventoryHtml(machine);
   const purity = showsPurity(role) ? `<p>${purityHtml(machine)}</p>` : "";
   const route = showsRoute(role) ? routeHtml(machine) : "";
-  const interconnect = showsInterconnect(role) ? interconnectHtml() : "";
+  const interconnect = showsInterconnect(role) ? interconnectHtml(machine) : "";
   const head = `
       <div class="card-head">
         <h2>${esc(machine.name)} <span class="meta">${esc(roleName(role))}</span></h2>
@@ -462,7 +602,7 @@ function machineCard(machine) {
       <p class="meta">${machineMeta(machine)}</p>
       <p class="row-actions">${itdogHtml(machine)} <button type="button" data-pause="${esc(machine.id)}" data-paused="${machine.probe_paused ? "1" : "0"}">${machine.probe_paused ? "继续探测" : "暂停探测"}</button> <button type="button" data-delete="${esc(machine.id)}" data-name="${esc(machine.name)}">删除</button></p>
       ${installHtml(machine)}`;
-  return `<article class="card">${head}${purity}${chart}${route}${interconnect}</article>`;
+  return `<article class="card">${head}${inventory}${purity}${chart}${route}${interconnect}</article>`;
 }
 
 function showsPurity(role) {
@@ -477,8 +617,15 @@ function showsInterconnect(role) {
   return role === "direct";
 }
 
-function interconnectHtml() {
-  return `<section class="interconnect"><h3>国际互联</h3><p class="hint">还没有国际互联测量。这里不显示编造的线路或跳点。</p></section>`;
+function interconnectHtml(machine) {
+  const info = machine.interconnect;
+  if (!info || info.pending) {
+    return `<section class="interconnect"><h3>国际互联</h3><p class="hint">等待第一次国际互联探测。</p></section>`;
+  }
+  const row = info.regions.map((region) => `<span>${esc(region.label)} ${esc(region.text)}</span>`).join("");
+  const windows = info.daypart_labels?.length ? `<p class="meta">已测时段：${esc(info.daypart_labels.join("、"))}</p>` : "";
+  const hint = info.hint ? `<p class="hint">${esc(info.hint)}</p>` : "";
+  return `<section class="interconnect"><h3>国际互联</h3><p class="interconnect-row">${row}</p>${windows}${hint}</section>`;
 }
 
 function routeHtml(machine) {
@@ -543,7 +690,7 @@ function roleName(role) {
 function roleHint(role) {
   if (role === "relay") return "中转：看延迟和回程，不看 IP 纯净度。";
   if (role === "landing") return "落地：看 IP 纯净度，不看回程。";
-  return "直连：看 IP 纯净度、回程和国际互联。国际互联还没有实测。";
+  return "直连：看 IP 纯净度、回程和国际互联。";
 }
 
 function overviewTable(data) {
@@ -553,7 +700,7 @@ function overviewTable(data) {
       const role = machine.role || "direct";
       const purityCell = showsPurity(role) ? esc(purityText(machine)) : "—";
       const lineCell = showsRoute(role) ? esc(lineSummary(machine)) : "—";
-      const interconnectCell = showsInterconnect(role) ? "尚未测量" : "—";
+      const interconnectCell = esc(interconnectSummary(machine));
       return `<tr><td>${esc(machine.name)}${installHtml(machine)}</td><td>${esc(roleName(role))}</td><td>${esc(machine.public_ipv4 || "—")}<div>${itdogHtml(machine)}</div></td><td>${purityCell}</td><td>${lineCell}</td><td>${interconnectCell}</td><td>${esc(statusText(machine))}</td>${cells}<td>${esc(failRate(machine))}</td><td>${esc(localTime(machine.last_seen_at))}</td></tr>`;
     })
     .join("");
@@ -639,6 +786,8 @@ function machineNotes(machine) {
     return last && last.total > 0 && last.fail === last.total;
   });
   if (latestFailed) notes.push({ kind: "fail", text: "探针已上报，但目标 TCP 连接失败" });
+  if (machine.inventory?.expiry_mark === "expired") notes.push({ kind: "expired", text: "已经到期" });
+  else if (machine.inventory?.expiry_mark === "soon") notes.push({ kind: "soon", text: "30 天内到期" });
   if (!machine.probe_paused && !machine.offline && points.length > 0 && !latestFailed) {
     notes.push({ kind: "ok", text: "上报正常" });
   }
@@ -720,6 +869,7 @@ function errorText(code) {
     invalid_port: "端口需要在 1 到 65535 之间。",
     invalid_targets: "目标主机或端口无效。",
     invalid_role: "角色无效。",
+    invalid_inventory: "套餐信息无效。请检查日期、费用和文字。",
     invalid_route: "线路跳点无效。",
     invalid_pause: "暂停状态无效。",
     unauthorized: "登录已失效，请重新进入。",

@@ -16,9 +16,21 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 
 PURITY_URL = "https://my.ippure.com/v1/info"
 USER_AGENT = "j16tanzhen-probe/1"
+SGT = timezone(timedelta(hours=8))
+# Once per ISO week, and only inside these Asia/Singapore windows.
+# Evening matches the panel shade. The other three are the quiet and daytime samples.
+DAYPARTS = (
+    ("morning", 8, 10),
+    ("afternoon", 13, 15),
+    ("evening", 19, 23),
+    ("late", 1, 4),
+)
+BURST_COUNT = 12
 
 
 def main():
@@ -40,10 +52,13 @@ def main():
         raise SystemExit("需要 --panel 和 --token，或写入 config JSON。")
     backtrace_path = config.get("backtrace") or os.environ.get("J16_BACKTRACE") or default_backtrace_path()
     next_route = 0.0
+    interconnect_state = {}
     while True:
         interval = probe_interval(read_interval(args))
         try:
-            paused, next_route = run_once(panel, token, timeout, route_interval, next_route, backtrace_path)
+            paused, next_route = run_once(
+                panel, token, timeout, route_interval, next_route, backtrace_path, interconnect_state
+            )
         except Exception as exc:
             print(f"probe round failed: {exc}", file=sys.stderr)
             paused = False
@@ -91,7 +106,9 @@ def probe_interval(value):
     return value
 
 
-def run_once(panel, token, timeout, route_interval, next_route, backtrace_path=""):
+def run_once(panel, token, timeout, route_interval, next_route, backtrace_path="", interconnect_state=None):
+    if interconnect_state is None:
+        interconnect_state = {}
     config = request_json(f"{panel}/api/probe/config", token, timeout=timeout)
     if config.get("paused"):
         print("probe paused")
@@ -122,6 +139,7 @@ def run_once(panel, token, timeout, route_interval, next_route, backtrace_path="
         print(f"ingest accepted={response.get('accepted')}")
     else:
         print("nothing to report", file=sys.stderr)
+    maybe_interconnect(panel, token, timeout, config, interconnect_state)
     if route_interval > 0 and time.time() >= next_route:
         status, rows = collect_backtrace(backtrace_path)
         body = {"route_status": status}
@@ -131,6 +149,130 @@ def run_once(panel, token, timeout, route_interval, next_route, backtrace_path="
         print(f"backtrace status={status} rows={route_response.get('backtrace')}")
         next_route = time.time() + max(60, route_interval)
     return False, next_route
+
+
+def as_sgt(when):
+    if isinstance(when, (int, float)):
+        when = datetime.fromtimestamp(when, timezone.utc)
+    elif when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.astimezone(SGT)
+
+
+def current_daypart(when):
+    local = as_sgt(when)
+    minutes = local.hour * 60 + local.minute
+    for name, start, end in DAYPARTS:
+        if start * 60 <= minutes < end * 60:
+            return name
+    return None
+
+
+def iso_week_key(when):
+    iso = as_sgt(when).date().isocalendar()
+    return f"{iso[0]}-W{iso[1]:02d}"
+
+
+def interconnect_due(now, filled, state):
+    daypart = current_daypart(now)
+    if not daypart:
+        return None
+    week = iso_week_key(now)
+    if state.get("done") == (week, daypart):
+        return None
+    if daypart in set(filled or []):
+        return None
+    if state.get("retry_key") == (week, daypart) and time.time() < state.get("retry_after", 0):
+        return None
+    return daypart
+
+
+def burst_average(samples):
+    ok = [latency for success, latency in samples if success and latency is not None]
+    fail = len(samples) - len(ok)
+    if not ok:
+        return None, 0, fail
+    return sum(ok) / len(ok), len(ok), fail
+
+
+def maybe_interconnect(panel, token, timeout, config, state):
+    block = config.get("interconnect")
+    if not isinstance(block, dict) or not block.get("enabled"):
+        return
+    regions = [
+        item for item in (block.get("regions") or [])
+        if isinstance(item, dict) and item.get("id") and item.get("host")
+    ]
+    if not regions:
+        return
+    filled = [item for item in (block.get("filled") or []) if isinstance(item, str)]
+    now = datetime.now(timezone.utc)
+    daypart = interconnect_due(now, filled, state)
+    if not daypart:
+        return
+    payload = measure_interconnect(regions, daypart, timeout)
+    try:
+        response = request_json(
+            f"{panel}/api/ingest",
+            token,
+            {"interconnect": payload},
+            timeout=max(float(timeout or 0), 20),
+        )
+    except Exception as exc:
+        print(f"interconnect: {exc}", file=sys.stderr)
+        state["retry_key"] = (iso_week_key(now), daypart)
+        state["retry_after"] = time.time() + 600
+        return
+    print(f"interconnect accepted={response.get('interconnect')} daypart={daypart}")
+    if response.get("ok"):
+        state["done"] = (iso_week_key(now), daypart)
+
+
+def measure_interconnect(regions, daypart, timeout):
+    started = datetime.now(timezone.utc)
+    connect_timeout = 2.0 if not timeout else min(float(timeout), 2.0)
+
+    def one(region):
+        avg, success, fail = burst_tcp(region["host"], int(region.get("port") or 443), connect_timeout, BURST_COUNT)
+        item = {"region": region["id"], "success_count": success, "fail_count": fail}
+        if avg is not None:
+            item["avg_ms"] = round(avg, 3)
+        state = f"{avg:.1f} ms" if avg is not None else "fail"
+        print(f"interconnect {daypart} {region.get('label') or region['id']} {state}")
+        return item
+
+    workers = min(5, len(regions))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        samples = list(pool.map(one, regions))
+    return {
+        "daypart": daypart,
+        "sampled_at": started.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+        "samples": samples,
+    }
+
+
+def burst_tcp(host, port, timeout, count):
+    try:
+        resolved = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+    except OSError as exc:
+        print(f"dns {host}: {exc}", file=sys.stderr)
+        return None, 0, count
+    samples = []
+    for index in range(count):
+        samples.append(tcp_connect(resolved, port, timeout))
+        if index + 1 < count:
+            time.sleep(0.05)
+    return burst_average(samples)
+
+
+def tcp_connect(ip, port, timeout):
+    started = time.perf_counter()
+    try:
+        with socket.create_connection((ip, int(port)), timeout=timeout):
+            return True, (time.perf_counter() - started) * 1000
+    except OSError as exc:
+        print(f"tcp {ip}:{port}: {exc}", file=sys.stderr)
+        return False, None
 
 
 def tcp_ping(host, port, timeout):
