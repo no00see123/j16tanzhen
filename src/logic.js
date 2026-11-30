@@ -293,12 +293,33 @@ function parseExpiresOn(value) {
   return { date: value };
 }
 
+// Fee a human types: "7.99", "7.99刀", "7.99刀/月", "$7.99", "¥7.99",
+// "7.99元/月" all mean 7.99. Currency symbols and unit suffixes are
+// stripped; the billing period comes from the separate fee_period
+// select, never from the number. Returns the normalised numeric string,
+// "" for empty, or null for anything that is not a number.
+export function normalizeFeeAmount(value) {
+  if (value == null) return "";
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : null;
+  if (typeof value !== "string") return null;
+  let text = value.trim();
+  if (!text) return "";
+  text = text
+    .replace(/[¥￥$€£]/g, "")
+    .replace(/(?:USD|CNY|RMB|美元|人民币|刀|元|块|円)/gi, "")
+    .replace(/\/\s*(?:月|年|每月|每年|month|year)s?/gi, "")
+    .replace(/,/g, "")
+    .trim();
+  if (!/^\d+(\.\d{1,2})?$/.test(text)) return null;
+  return text;
+}
+
 function parseFeeAmount(value) {
   if (value == null || value === "") return { cents: null };
   let amount = value;
   if (typeof amount === "string") {
-    const text = amount.trim();
-    if (!/^\d+(\.\d{1,2})?$/.test(text)) return { error: true };
+    const text = normalizeFeeAmount(amount);
+    if (text == null || text === "") return { error: true };
     amount = Number(text);
   }
   if (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0 || amount > 1000000) return { error: true };

@@ -126,4 +126,21 @@ assert(appCode.includes("ASN ${"), "purity must still show ASN");
 assert(appCode.includes("monthly_equivalent"), "annual fee must still show its monthly equivalent");
 assert(appCode.includes("expires_on"), "inventory must still show the expiry date");
 
+// PR4: inventory save must work with human-typed fees, give inline
+// feedback in the card, and show the saved product info prominently.
+assert(appCode.includes("normalizeFeeAmount"), "client must normalise the fee before sending");
+assert(appCode.includes("7.99刀"), "client normaliser must accept a 刀/月 suffix");
+assert(appCode.includes("inventoryMsg"), "save feedback must live in the card, not only in the top admin error");
+assert(appCode.includes('text: "已保存"'), "a successful save must say 已保存 in the card");
+assert(appCode.includes("费用只能填数字"), "a bad fee must explain itself inline in the card");
+assert(appCode.includes("费用（只填数字，如 7.99）"), "fee label must say only a number is needed");
+// Saved inventory is prominent: it renders directly under the header,
+// before the chart — never only inside the footer input boxes.
+assert(cardReturn.indexOf("${inventory}") !== -1, "machine card must render the inventory visual");
+assert(cardReturn.indexOf("${inventory}") < cardReturn.indexOf("${chart}"), "inventory visual must come before the chart");
+assert(cardReturn.indexOf("${inventory}") < cardReturn.indexOf("${footer}"), "inventory visual must not be in the supporting footer");
+assert(!appCode.slice(appCode.indexOf("const footer ="), appCode.indexOf("return `<article")).includes("inventoryHtml"), "footer must not render the inventory visual any more");
+assert(cssCode.includes(".inv-msg"), "inline save feedback needs styling");
+assert(cssCode.includes(".inventory { margin: 0.5rem"), "inventory panel must be a raised panel under the header, not a footer note");
+
 console.log("ui-pr1 tests passed");

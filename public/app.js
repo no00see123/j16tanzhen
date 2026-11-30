@@ -24,6 +24,10 @@ let skipCapture = false;
 let openInstalls = new Set();
 let openInstallFor = null;
 let openInventory = new Set();
+// One-shot inline feedback for the inventory form, shown in the card
+// where the user clicked 保存套餐 (consumed on the next render, so a
+// later 60s poll does not keep showing a stale "已保存").
+let inventoryMsg = {};
 let adminOpen = false;
 
 document.addEventListener("click", (event) => {
@@ -496,6 +500,25 @@ function blankMachineDraft() {
   };
 }
 
+// Same rules as src/logic.js normalizeFeeAmount: strip currency symbols
+// and unit suffixes ("7.99刀/月" -> "7.99"). Returns "" for empty, null
+// for anything that is not a number with at most 2 decimals.
+function normalizeFeeAmount(value) {
+  if (value == null) return "";
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : null;
+  if (typeof value !== "string") return null;
+  let text = value.trim();
+  if (!text) return "";
+  text = text
+    .replace(/[¥￥$€£]/g, "")
+    .replace(/(?:USD|CNY|RMB|美元|人民币|刀|元|块|円)/gi, "")
+    .replace(/\/\s*(?:月|年|每月|每年|month|year)s?/gi, "")
+    .replace(/,/g, "")
+    .trim();
+  if (!/^\d+(\.\d{1,2})?$/.test(text)) return null;
+  return text;
+}
+
 function inventoryPayload(source) {
   const read = (name) => {
     if (source?.elements?.[name]) return source.elements[name].value;
@@ -507,7 +530,11 @@ function inventoryPayload(source) {
     memory: read("memory"),
     traffic: read("traffic"),
     expires_on: read("expires_on"),
-    fee_amount: read("fee_amount"),
+    fee_amount: (() => {
+      const raw = read("fee_amount");
+      const norm = normalizeFeeAmount(raw);
+      return norm == null ? raw : norm;
+    })(),
     fee_period: read("fee_period"),
   };
 }
@@ -539,8 +566,9 @@ function inventoryFields(values, prefix) {
         <input id="${id("expires")}" name="expires_on" type="date" value="${esc(data.expires_on || "")}" />
       </div>
       <div>
-        <label for="${id("fee")}">费用</label>
-        <input id="${id("fee")}" name="fee_amount" inputmode="decimal" placeholder="金额" value="${esc(data.fee_amount ?? "")}" />
+        <label for="${id("fee")}">费用（只填数字，如 7.99）</label>
+        <input id="${id("fee")}" name="fee_amount" inputmode="decimal" placeholder="7.99" value="${esc(data.fee_amount ?? "")}" />
+        <p class="hint">只填数字；“刀 / 元 / $、/月”会自动去掉，按下面选的计费周期算。</p>
         <label for="${id("period")}">计费周期</label>
         <select id="${id("period")}" name="fee_period">
           <option value="" ${period === "" ? "selected" : ""}>未填</option>
@@ -591,6 +619,14 @@ function inventoryHtml(machine) {
   };
   const lines = Array.isArray(saved.lines) ? saved.lines : [];
   const open = openInventory.has(machine.id);
+  // Inline feedback, consumed on this render: success ("已保存") or the
+  // exact failure reason, shown in THIS card — never only in the admin
+  // section at the top of the page, where the user cannot see it.
+  const invMsg = inventoryMsg[machine.id];
+  delete inventoryMsg[machine.id];
+  const invMsgHtml = invMsg
+    ? `<p class="inv-msg ${invMsg.kind}" role="status">${esc(invMsg.text)}</p>`
+    : "";
   let visual = "";
   if (lines.length) {
     const days = daysLeft(saved.expires_on);
@@ -629,6 +665,7 @@ function inventoryHtml(machine) {
   }
   return `
     <section class="inventory">
+      ${invMsgHtml}
       ${visual}
       <details class="inventory-edit" data-machine="${esc(machine.id)}" ${open ? "open" : ""}>
         <summary>${lines.length ? "修改套餐" : "填写套餐"}</summary>
@@ -641,19 +678,36 @@ function inventoryHtml(machine) {
 }
 
 async function saveInventory(form) {
+  const id = form.dataset.machine;
+  // Fail fast, in this card, before any server round-trip: a fee like
+  // "7.99刀/月" normalises to 7.99, but "abc" / "7.999" cannot be saved.
+  const rawFee = form.elements.fee_amount ? form.elements.fee_amount.value : "";
+  if (rawFee.trim() !== "" && normalizeFeeAmount(rawFee) == null) {
+    inventoryMsg[id] = { kind: "error", text: "费用只能填数字，如 7.99（“7.99刀/月”也可以，会自动去掉单位）" };
+    openInventory.add(id);
+    captureDraft();
+    refresh();
+    return;
+  }
   formError = "";
   captureDraft();
-  const id = form.dataset.machine;
   const result = await api(`/api/admin/machines/${id}`, {
     method: "PUT",
     body: JSON.stringify(inventoryPayload(form)),
   });
   if (!result.response.ok) {
-    formError = errorText(result.data.error);
+    inventoryMsg[id] = {
+      kind: "error",
+      text: result.data.error === "invalid_inventory"
+        ? "没保存：套餐信息无效，请检查费用（只填数字，如 7.99）、到期日和文字。"
+        : errorText(result.data.error),
+    };
+    openInventory.add(id);
     captureDraft();
     refresh();
     return;
   }
+  inventoryMsg[id] = { kind: "ok", text: "已保存" };
   if (draft?.inventoryEdits) delete draft.inventoryEdits[id];
   openInventory.delete(id);
   formError = "";
@@ -693,6 +747,11 @@ function machineCard(machine) {
   const purity = showsPurity(role) ? purityHtml(machine) : "";
   const route = showsRoute(role) ? routeHtml(machine) : "";
   const interconnect = showsInterconnect(role) ? interconnectHtml(machine) : "";
+  // Product basic info is prominent, not footer text: plan name + price +
+  // renewal countdown sit directly under the header, above the chart, so
+  // at a glance you know what machine this is, what it costs and when
+  // to renew. The edit form stays behind 修改套餐, inside this section.
+  const inventory = inventoryHtml(machine);
   const head = `
       <div class="card-head">
         <div class="card-title">
@@ -702,18 +761,18 @@ function machineCard(machine) {
         <div class="notes">${notes.map((note) => `<span class="note ${note.kind}">${esc(note.text)}</span>`).join("")}</div>
       </div>`;
   // Supporting footer: IP + ITDOG (never for a relay), failure rate, last
-  // update, inventory line + edit, pause/delete, install command.
+  // update, pause/delete, install command. Inventory is NOT here any
+  // more — the saved visual lives under the header (see above).
   const footerMeta = showsIp(role)
     ? `${machineMeta(machine)} · ${itdogHtml(machine)} · 失败率 ${esc(failRate(machine))} · 最后更新 ${esc(localTime(machine.last_seen_at))}`
     : `失败率 ${esc(failRate(machine))} · 最后更新 ${esc(localTime(machine.last_seen_at))}`;
   const footer = `
       <footer class="card-footer">
         <p class="meta footer-meta">${footerMeta}</p>
-        ${inventoryHtml(machine)}
         <p class="row-actions"><button type="button" data-pause="${esc(machine.id)}" data-paused="${machine.probe_paused ? "1" : "0"}">${machine.probe_paused ? "继续探测" : "暂停探测"}</button> <button type="button" data-delete="${esc(machine.id)}" data-name="${esc(machine.name)}">删除</button></p>
         ${installHtml(machine)}
       </footer>`;
-  return `<article class="card">${head}${chart}${route}${interconnect}${purity}${footer}</article>`;
+  return `<article class="card">${head}${inventory}${chart}${route}${interconnect}${purity}${footer}</article>`;
 }
 
 function showsIp(role) {
