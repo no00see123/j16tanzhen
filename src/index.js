@@ -12,7 +12,7 @@ import {
 const ISPS = ["telecom", "unicom", "mobile"];
 const ROLES = ["direct", "relay", "landing"];
 const BUCKET_MS = 5 * 60 * 1000;
-const RETENTION_MS = 3 * 24 * 60 * 60 * 1000;
+const RETENTION_MS = 24 * 60 * 60 * 1000;
 const OFFLINE_AFTER_MS = 15 * 60 * 1000;
 const FUTURE_SKEW_MS = 2 * 60 * 1000;
 const COOKIE = "j16_panel";
