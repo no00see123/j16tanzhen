@@ -76,10 +76,15 @@ for (const cls of [".chart-tooltip", ".chips", ".chip", ".current-values", ".cha
 
 // PR2 hierarchy smoke test (source-level; app.js needs a DOM to run).
 // Card order: header -> chart -> route -> interconnect -> purity -> footer.
-const cardReturn = appCode.slice(appCode.indexOf("return `<article class=\"card\">"));
-assert(cardReturn.indexOf("${chart}") < cardReturn.indexOf("${route}"), "chart must come before route");
-assert(cardReturn.indexOf("${route}") < cardReturn.indexOf("${interconnect}"), "route must come before interconnect");
-assert(cardReturn.indexOf("${interconnect}") < cardReturn.indexOf("${purity}"), "interconnect must come before purity");
+const cardReturn = appCode.slice(appCode.indexOf("return `<article class=\"card\" data-machine-id="));
+assert(cardReturn.indexOf("${purity}") < cardReturn.indexOf("${inventory}"), "purity must come before inventory at the top of the card");
+assert(cardReturn.indexOf("${inventory}") < cardReturn.indexOf("${chart}"), "inventory must come before the chart");
+assert(cardReturn.indexOf("${chart}") < cardReturn.indexOf("${interconnect}"), "chart must come before interconnect");
+// (PR6 supersedes the old PR3 order: purity is now at the very top,
+// above inventory and the chart, so interconnect no longer precedes it.)
+// PR6: route is secondary — it now sits below interconnect and purity.
+assert(cardReturn.indexOf("${purity}") < cardReturn.indexOf("${route}"), "route must come after purity");
+assert(cardReturn.indexOf("${route}") < cardReturn.indexOf("${footer}"), "route must come before the supporting footer");
 assert(cardReturn.indexOf("${purity}") < cardReturn.indexOf("${footer}"), "purity must come before the supporting footer");
 const cardFn = appCode.slice(appCode.indexOf("function machineCard"), appCode.indexOf("function showsIp"));
 assert(!cardFn.includes('<p class="hint">${esc(roleHint(role))}</p>'), "the per-card role hint paragraph is gone (it lives in the add-machine form)");
@@ -144,3 +149,40 @@ assert(cssCode.includes(".inv-msg"), "inline save feedback needs styling");
 assert(cssCode.includes(".inventory { margin: 0.5rem"), "inventory panel must be a raised panel under the header, not a footer note");
 
 console.log("ui-pr1 tests passed");
+
+// PR6: machine drag sorting (desktop drag + mobile ↑ ↓, saved server-side).
+assert(appCode.includes("drag-handle"), "cards need a drag handle");
+assert(appCode.includes('draggable="true"'), "the handle must be draggable");
+assert(appCode.includes("/api/admin/machines/order"), "reorder must save to the server");
+assert(appCode.includes("data-move-up") && appCode.includes("data-move-down"), "↑ ↓ buttons are the touch fallback");
+assert(appCode.includes("已保存排序"), "a saved order must be confirmed visibly");
+assert(appCode.includes("排序没保存"), "a failed save must be shown, not silent");
+assert(appCode.includes("draggingId"), "a drag in progress must block the 60s refresh");
+assert(appCode.includes("data-machine-id"), "cards must carry their machine id for reordering");
+assert(appCode.includes("sort-hint"), "the sort hint must be visible, not hidden");
+assert(cssCode.includes(".drag-handle"), "drag handle needs styling");
+assert(cssCode.includes(".card.drag-over"), "a drop target needs a visible outline");
+assert(cssCode.includes(".sort-msg"), "sort status needs styling");
+// PR6: interconnect stays 5 regions, compressed, with the method clarified.
+assert(appCode.includes("VPS → Vultr 测速点 TCP 443"), "interconnect must say what it measures: TCP 443 from the VPS to Vultr, not a website");
+assert(appCode.includes("daypart-dot"), "compressed interconnect keeps the daypart dots");
+assert(appCode.includes("ic-hint-badge"), "compressed interconnect keeps the evening badge");
+assert(!/tpe-tw-ping|taiwan|taipei/i.test(appCode), "no Taiwan target may be invented in the frontend");
+assert(/\.ic-bars\s*\{[^}]*grid-template-columns:\s*1fr 1fr/.test(cssCode), "interconnect bars must be a 2-column grid on wide cards");
+assert(cssCode.includes("height: 6px"), "interconnect bars must be slimmer (6px)");
+assert(cssCode.includes(".ic-method"), "the interconnect method line needs styling");
+// Route content itself is untouched by the move: verdict + exceptions +
+// the collapsed 12-row table all still render.
+assert(appCode.includes("backtraceSummary"), "route verdict summary stays");
+assert(appCode.includes("全部 ${report.rows.length} 行回程"), "collapsed backtrace table stays");
+console.log("ui-pr1 PR6 checks passed");
+
+// PR6: purity at the very top, compact, with a quiet IPpure jump link.
+assert(appCode.includes("purity-top"), "purity must use the compact top strip");
+assert(appCode.includes('href="https://my.ippure.com/"'), "purity needs an IPpure jump link to the official site");
+assert(appCode.includes('target="_blank"'), "the IPpure link must open in a new tab");
+assert(appCode.includes("去 IPpure 查看"), "the IPpure link text must say where it goes");
+assert(!/iframe.*ippure|ippure.*iframe/i.test(appCode), "IPpure must be a link, never embedded or iframed");
+assert(cssCode.includes(".purity-top .purity-dial"), "top purity dial must be shrunk (48px)");
+assert(cssCode.includes(".purity-link"), "the IPpure link needs quiet muted styling");
+console.log("ui-pr1 PR6 purity-top checks passed");
