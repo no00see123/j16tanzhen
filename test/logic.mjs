@@ -243,7 +243,7 @@ assert(worker.includes("parseMachineOrder"), "reorder validation is wired");
 assert(worker.includes('PUT /api/admin/machines/order'), "reorder endpoint exists");
 assert(worker.includes("ORDER BY m.sort_order, m.name, m.id"), "panel must return machines in sort_order");
 assert(worker.includes("MAX(sort_order)"), "new machines go to the end of the order");
-assert(worker.includes("INTERCONNECT_RETENTION_MS"), "interconnect retention is separate from 3-day charts");
+assert(worker.includes("INTERCONNECT_RETENTION_MS"), "interconnect retention is separate from 24-hour charts");
 assert(!/PANEL_SECRET\s*[:=]\s*["']/.test(worker), "worker must not assign a secret");
 
 console.log("logic tests passed");
