@@ -348,7 +348,12 @@ button.scale-toggle[aria-pressed="true"] { background: var(--accent-bg); color: 
   border: 1px solid var(--line-strong);
   margin-top: 0.4rem;
 }
-.inventory { margin: 0.35rem 0 0.15rem; }
+/* Inventory is product basic info, not a footer note: a raised panel
+   directly under the header, so plan / price / renewal read first. */
+.inventory { margin: 0.5rem 0 0.75rem; padding: 0.75rem 0.85rem; background: var(--card-raised); border: 1px solid var(--line); border-radius: var(--radius-lg); }
+.inv-msg { margin: 0 0 0.5rem; font-size: 13px; font-weight: 600; }
+.inv-msg.ok { color: var(--ok); }
+.inv-msg.error { color: var(--bad); }
 .inventory .hint { font-size: 12px; color: var(--faint); }
 /* Inventory visual, top tier left-to-right: plan name (identity) | price
    (big monthly number) | renewal countdown (big days number). Specs are

@@ -10,6 +10,7 @@ import {
   inDaypart,
   inventoryLines,
   inventoryView,
+  normalizeFeeAmount,
   parseInterconnect,
   parseInventory,
   presentInterconnect,
@@ -162,6 +163,23 @@ assert(inventoryView({}, today).lines.length === 0, "blank inventory adds no lin
 
 const oddYear = inventoryView({ fee_cents: 10000, fee_period: "year" }, today);
 assert(oddYear.lines.join(" ").includes("合每月 8.33"), oddYear.lines.join(" "));
+
+// PR4: a fee typed the way a human types it must save. "7.99刀/月" is
+// 7.99 with the period taken from the fee_period select, not the number.
+assert(normalizeFeeAmount("7.99刀/月") === "7.99", "7.99刀/月 normalises to 7.99");
+assert(normalizeFeeAmount("$7.99") === "7.99", "$7.99 normalises to 7.99");
+assert(normalizeFeeAmount("¥7.99元/月") === "7.99", "¥7.99元/月 normalises to 7.99");
+assert(normalizeFeeAmount("7.99") === "7.99", "plain 7.99 is unchanged");
+assert(normalizeFeeAmount("") === "", "empty fee stays empty");
+assert(normalizeFeeAmount("abc") == null, "abc is not a fee");
+assert(normalizeFeeAmount("7.999") == null, "3 decimals are still rejected");
+const feeWithSuffix = parseInventory({ fee_amount: "7.99刀/月", fee_period: "month" });
+assert(feeWithSuffix.inventory.fee_cents === 799, `7.99刀/月 must save as 799 cents, got ${feeWithSuffix.inventory?.fee_cents}`);
+assert(feeWithSuffix.inventory.fee_period === "month", "period comes from the select, not the suffix");
+const feeDollarYear = parseInventory({ fee_amount: "$7.99", fee_period: "year" });
+assert(feeDollarYear.inventory.fee_cents === 799, "$7.99 must save as 799 cents");
+assert(parseInventory({ fee_amount: "abc", fee_period: "month" }).error === "invalid_inventory", "abc is still rejected");
+assert(parseInventory({ fee_amount: "7.999", fee_period: "month" }).error === "invalid_inventory", "7.999 is still rejected");
 
 assert(parseInventory({}).inventory.plan_name == null, "missing fields stay empty");
 assert(parseInventory({ fee_amount: "16.9" }).error === "invalid_inventory", "amount needs a period");
