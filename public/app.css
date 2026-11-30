@@ -270,7 +270,8 @@ button.scale-toggle[aria-pressed="true"] { background: var(--accent-bg); color: 
   padding-top: 10px;
   margin-top: 12px;
 }
-.route h3, .interconnect h3 { margin: 0 0 4px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.route h3, .interconnect h3 { margin: 0 0 2px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.interconnect { margin-top: 2px; }
 .section-label { font-size: 13px; font-weight: 600; color: var(--muted); }
 .route, .interconnect { font-size: 14px; color: var(--text-2); }
 .route p, .interconnect p { margin: 0.15rem 0; }
@@ -284,16 +285,23 @@ button.scale-toggle[aria-pressed="true"] { background: var(--accent-bg); color: 
 .interconnect-row { display: flex; flex-wrap: wrap; gap: 0.35rem 0.5rem; margin: 0.15rem 0; }
 /* Interconnect bars: fastest first; bar length encodes the ms value.
    Fastest region's bar is green, the rest quiet; a failed region is red text, no bar. */
-.ic-bars { display: flex; flex-direction: column; gap: 6px; margin: 6px 0 2px; }
-.ic-row { display: flex; align-items: center; gap: 10px; }
-.ic-label { width: 3.2rem; flex: none; font-size: 13px; color: var(--text-2); }
-.ic-track { flex: 1; height: 8px; background: var(--muted-bg); border-radius: var(--radius-pill); overflow: hidden; }
+/* Interconnect, compressed (PR6): 5 regions in a 2-column grid on wide
+   cards (3 rows instead of 5), 6px bars, 12px type — the section shrinks
+   by roughly a third, but all 5 regions + values + daypart dots + the
+   evening badge stay visible at a glance. No collapse, no text list.
+   Single column again below 560px so bars stay comparable on mobile. */
+.ic-bars { display: grid; grid-template-columns: 1fr 1fr; gap: 3px 18px; margin: 4px 0 2px; }
+@media (max-width: 560px) { .ic-bars { grid-template-columns: 1fr; } }
+.ic-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ic-label { width: 2.6rem; flex: none; font-size: 12px; color: var(--text-2); white-space: nowrap; }
+.ic-track { flex: 1; min-width: 0; height: 6px; background: var(--muted-bg); border-radius: var(--radius-pill); overflow: hidden; }
 .ic-fill { display: block; height: 100%; background: var(--accent-strong); border-radius: var(--radius-pill); }
 .ic-row.fastest .ic-fill { background: var(--ok); }
 .ic-row.failed .ic-track { background: transparent; }
-.ic-val { width: 4.5rem; flex: none; text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 13px; color: var(--text-2); }
+.ic-val { width: 3.9rem; flex: none; text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text-2); white-space: nowrap; }
 .ic-row.failed .ic-val { color: var(--bad); }
-.ic-foot { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: center; margin-top: 8px; }
+.ic-foot { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; align-items: center; margin-top: 4px; }
+.ic-method { font-size: 12px; color: var(--faint); margin: 2px 0 0; }
 .daypart-dots { display: flex; flex-wrap: wrap; gap: 0.35rem 0.9rem; }
 .daypart-dot { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 12px; color: var(--faint); }
 .daypart-dot .dot { width: 8px; height: 8px; border-radius: 50%; border: 1px solid var(--muted); background: transparent; }
@@ -445,3 +453,28 @@ a:hover { text-decoration: underline; color: var(--accent-strong); }
   .scale-toggle { min-height: 44px; }
   .row-actions button { min-height: 40px; }
 }
+
+/* --- Machine order (PR6) --- */
+.card-sort { display: flex; flex-direction: column; align-items: center; gap: 2px; flex: none; padding-top: 2px; }
+.drag-handle { cursor: grab; color: var(--faint); font-size: 18px; line-height: 1; padding: 2px 4px; border-radius: var(--radius-md); user-select: none; touch-action: none; }
+.drag-handle:hover { color: var(--accent-strong); background: var(--muted-bg); }
+.drag-handle:active { cursor: grabbing; }
+.move-btn { padding: 0.05rem 0.4rem; min-height: 22px; font-size: 12px; line-height: 1; }
+.move-btn:disabled { opacity: 0.3; cursor: default; }
+.card.dragging { opacity: 0.45; }
+.card.drag-over { outline: 2px solid var(--accent); outline-offset: -2px; }
+.sort-hint { margin: 0.25rem 0 0; }
+.sort-msg { margin: 0.25rem 0 0; font-size: 13px; color: var(--ok); }
+.sort-msg.error { color: var(--bad); }
+
+/* --- Purity at the very top of the card (PR6): compact strip, not a
+   big block — 48px dial (was 64px), verdict beside it, facts as small
+   chips, and a quiet muted IPpure jump link. It must not push the
+   chart down. --- */
+.purity-top { gap: 0.5rem 0.75rem; margin: 0.25rem 0 0; border-top: none; padding-top: 0; }
+.purity-top .purity-dial { width: 48px; height: 48px; }
+.purity-top .purity-dial svg { width: 48px; height: 48px; }
+.purity-top .purity-score { top: 15px; font-size: 15px; }
+.purity-top .purity-band { font-size: 16px; }
+.purity-link { font-size: 12px; color: var(--faint); border: 1px solid var(--line-faint); border-radius: var(--radius-md); padding: 2px 8px; text-decoration: none; white-space: nowrap; }
+.purity-link:hover { color: var(--text-2); border-color: var(--line-strong); }

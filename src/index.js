@@ -3,6 +3,7 @@ import {
   inventoryView,
   parseInterconnect,
   parseInventory,
+  parseMachineOrder,
   presentInterconnect,
   probeInterconnectPayload,
   weekKey,
@@ -38,6 +39,7 @@ async function handleApi(request, env, url) {
     if (route === "POST /api/logout") return logout(request);
     if (route === "GET /api/panel") return panel(request, env);
     if (route === "POST /api/admin/machines") return createMachine(request, env);
+    if (route === "PUT /api/admin/machines/order") return reorderMachines(request, env);
     if (route === "PUT /api/admin/targets") return replaceTargets(request, env);
     if (route === "GET /api/probe/config") return probeConfig(request, env);
     if (route === "POST /api/ingest") return ingest(request, env);
@@ -84,11 +86,11 @@ async function panel(request, env) {
               m.purity_fraud_score, m.purity_is_residential, m.purity_is_broadcast,
               m.purity_ip, m.purity_asn, m.purity_as_organization, m.purity_reported_at,
               m.plan_name, m.cpu_label, m.memory_label, m.traffic_label, m.expires_on,
-              m.fee_cents, m.fee_period,
+              m.fee_cents, m.fee_period, m.sort_order,
               t.token_plain AS ingest_token
        FROM machines m
        LEFT JOIN ingest_tokens t ON t.machine_id = m.id
-       ORDER BY m.name, m.id`,
+       ORDER BY m.sort_order, m.name, m.id`,
     ).all(),
     env.DB.prepare("SELECT id, isp, label, host, port, created_at FROM targets").all(),
     env.DB.prepare(
@@ -241,12 +243,17 @@ async function createMachine(request, env) {
   const id = crypto.randomUUID();
   const token = newIngestToken();
   const createdAt = new Date().toISOString();
+  // New machines go to the end of the user's order, not into the middle
+  // of the old alphabetical order.
+  const maxRow = await env.DB.prepare("SELECT COALESCE(MAX(sort_order), 0) AS max_order FROM machines").first();
+  const sortOrder = (maxRow?.max_order ?? 0) + 1;
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO machines (
          id, name, created_at, last_seen_at, public_ipv4, check_port, role,
-         plan_name, cpu_label, memory_label, traffic_label, expires_on, fee_cents, fee_period
-       ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         plan_name, cpu_label, memory_label, traffic_label, expires_on, fee_cents, fee_period,
+         sort_order
+       ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
       id,
       name,
@@ -261,6 +268,7 @@ async function createMachine(request, env) {
       fields.expires_on,
       fields.fee_cents,
       fields.fee_period,
+      sortOrder,
     ),
     env.DB.prepare(
       "INSERT INTO ingest_tokens (machine_id, token_hash, created_at, token_plain) VALUES (?, ?, ?, ?)",
@@ -270,6 +278,23 @@ async function createMachine(request, env) {
     { id, name, role, created_at: createdAt, public_ipv4: publicIpv4, check_port: checkPort, token },
     201,
   );
+}
+
+async function reorderMachines(request, env) {
+  const auth = await requirePanel(request, env);
+  if (auth) return auth;
+  const body = await readJson(request);
+  if (body.error) return json({ error: body.error }, 400);
+  const existing = await env.DB.prepare("SELECT id FROM machines").all();
+  const parsed = parseMachineOrder(body.value, existing.results.map((row) => row.id));
+  if (parsed.error) return json({ error: parsed.error }, 400);
+  // One batch: every machine gets its new position, or none does.
+  await env.DB.batch(
+    parsed.order.map((id, index) =>
+      env.DB.prepare("UPDATE machines SET sort_order = ? WHERE id = ?").bind(index, id),
+    ),
+  );
+  return json({ ok: true, ids: parsed.order });
 }
 
 async function updateInventory(request, env, id) {

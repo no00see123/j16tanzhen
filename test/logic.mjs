@@ -13,6 +13,7 @@ import {
   normalizeFeeAmount,
   parseInterconnect,
   parseInventory,
+  parseMachineOrder,
   presentInterconnect,
   probeInterconnectPayload,
   weekKey,
@@ -181,6 +182,20 @@ assert(feeDollarYear.inventory.fee_cents === 799, "$7.99 must save as 799 cents"
 assert(parseInventory({ fee_amount: "abc", fee_period: "month" }).error === "invalid_inventory", "abc is still rejected");
 assert(parseInventory({ fee_amount: "7.999", fee_period: "month" }).error === "invalid_inventory", "7.999 is still rejected");
 
+// PR6: machine order must be exactly the panel's ids, each once.
+const orderIds = ["a", "b", "c"];
+assert(parseMachineOrder({ ids: ["b", "a", "c"] }, orderIds).order.join(",") === "b,a,c", "reorder keeps the given order");
+assert(parseMachineOrder({ ids: ["a", "b"] }, orderIds).error === "invalid_order", "a partial list is rejected");
+assert(parseMachineOrder({ ids: ["a", "b", "c", "c"] }, orderIds).error === "invalid_order", "a duplicate id is rejected");
+assert(parseMachineOrder({ ids: ["a", "b", "x"] }, orderIds).error === "invalid_order", "an unknown id is rejected");
+assert(parseMachineOrder({ ids: [] }, orderIds).error === "invalid_order", "an empty list is rejected");
+assert(parseMachineOrder(null, orderIds).error === "invalid_order", "a missing body is rejected");
+assert(parseMachineOrder({ ids: ["a", "b", "c"] }, []).error === "invalid_order", "no machines means no reorder");
+// PR6: interconnect stays exactly 5 Vultr regions — no Taiwan was added
+// (Vultr has no Taiwan datacenter; its official FAQ list has no Taipei).
+assert(REGIONS.length === 5, `interconnect must stay 5 regions, got ${REGIONS.length}`);
+assert(!REGIONS.some((region) => /taiwan|taipei|tpe/i.test(region.id + region.label)), "no Taiwan region may be invented");
+
 assert(parseInventory({}).inventory.plan_name == null, "missing fields stay empty");
 assert(parseInventory({ fee_amount: "16.9" }).error === "invalid_inventory", "amount needs a period");
 assert(parseInventory({ fee_period: "year" }).error === "invalid_inventory", "period needs an amount");
@@ -210,12 +225,24 @@ assert(!/DROP\s+TABLE/i.test(migration), "migration must not drop tables");
 assert(migration.includes("CREATE TABLE interconnect_samples"), "samples table");
 assert(migration.includes("CREATE TABLE interconnect_targets"), "targets table");
 
+// PR6: migration 0007 adds sort_order; it must not touch anything else.
+const migration7 = fs.readFileSync(new URL("../migrations/0007_sort_order.sql", import.meta.url), "utf8");
+assert(migration7.includes("ADD COLUMN sort_order"), "0007 must add sort_order");
+assert(migration7.includes("INTEGER NOT NULL DEFAULT 0"), "0007 sort_order defaults to 0");
+assert(!/DROP\s+TABLE/i.test(migration7), "0007 must not drop tables");
+assert(!/DELETE\s+FROM\s+machines/i.test(migration7), "0007 must not wipe machines");
+assert(/does NOT apply/i.test(migration7) || /wrangler d1 migrations apply/i.test(migration7), "0007 must warn that merging does not apply it to production D1");
+
 const worker = fs.readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
 assert(worker.includes("updateInventory"), "edit route");
 assert(worker.includes('request.method === "PUT" && machinePath'), "PUT machine route");
 assert(worker.includes("interconnect_samples"), "ingest stores interconnect");
 assert(worker.includes("parseInventory"), "inventory parser is wired");
 assert(worker.includes("probeInterconnectPayload"), "config is role gated");
+assert(worker.includes("parseMachineOrder"), "reorder validation is wired");
+assert(worker.includes('PUT /api/admin/machines/order'), "reorder endpoint exists");
+assert(worker.includes("ORDER BY m.sort_order, m.name, m.id"), "panel must return machines in sort_order");
+assert(worker.includes("MAX(sort_order)"), "new machines go to the end of the order");
 assert(worker.includes("INTERCONNECT_RETENTION_MS"), "interconnect retention is separate from 3-day charts");
 assert(!/PANEL_SECRET\s*[:=]\s*["']/.test(worker), "worker must not assign a secret");
 

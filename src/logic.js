@@ -16,6 +16,14 @@ export const REGIONS = [
   { id: "use", label: "美东" },
   { id: "eu", label: "欧洲" },
 ];
+// No Taiwan/Taipei region: Vultr has no Taiwan datacenter — its official
+// looking-glass list (vultr.com/resources/faq, "How can I test Vultr
+// download speeds?", checked 2026-11-30) lists 32 locations and none is
+// in Taiwan, and Taipei's nearest Vultr region is Tokyo. Do NOT invent
+// tpe-tw-ping.vultr.com: *.ping.vultr.com resolves via wildcard, so DNS
+// alone proves nothing. Adding a real 6th region later is one REGIONS
+// entry + one interconnect_targets row in a migration (the probe payload
+// is built from REGIONS order against that table).
 
 // Morning and afternoon are two hours. Evening matches the existing 19:00–23:00 shade.
 // Late night is 01:00–04:00, after midnight and well before the morning window.
@@ -143,6 +151,22 @@ export function eveningHint(pairs) {
   const late = usable.reduce((sum, pair) => sum + pair.late, 0) / usable.length;
   if (evening >= late * 1.5 && evening - late >= 30) return "晚高峰明显高于深夜。";
   return null;
+}
+
+// Machine order: the saved list must contain exactly the panel's machine
+// ids, each once, no unknown ids. Anything else is rejected so a stale
+// or partial client list can never silently drop a machine.
+export function parseMachineOrder(value, existingIds) {
+  const existing = Array.isArray(existingIds) ? existingIds : [];
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "invalid_order" };
+  const ids = value.ids;
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length !== existing.length) return { error: "invalid_order" };
+  const seen = new Set();
+  for (const id of ids) {
+    if (typeof id !== "string" || !id || seen.has(id) || !existing.includes(id)) return { error: "invalid_order" };
+    seen.add(id);
+  }
+  return { order: ids };
 }
 
 export function parseInterconnect(value, now = new Date()) {

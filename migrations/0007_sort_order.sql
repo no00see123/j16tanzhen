@@ -1,0 +1,14 @@
+-- 0007: machine sort order (PR6).
+--
+-- IMPORTANT: merging this PR does NOT apply the migration to production
+-- D1. Cloudflare Workers Builds redeploys the Worker but never runs D1
+-- migrations. Apply it separately, once, after merging:
+--   wrangler d1 migrations apply j16tanzhen --remote
+-- Until it is applied, the panel's ORDER BY sort_order fails and the
+-- reorder endpoint returns database_error; reordering must wait for it.
+--
+-- Existing rows all start at 0, so until the user drags a card the panel
+-- keeps its old order (ORDER BY sort_order, name, id). New machines get
+-- MAX(sort_order)+1, i.e. they go to the end, not into the middle of the
+-- old alphabetical order.
+ALTER TABLE machines ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;

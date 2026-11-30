@@ -29,6 +29,15 @@ let openInventory = new Set();
 // later 60s poll does not keep showing a stale "已保存").
 let inventoryMsg = {};
 let adminOpen = false;
+// Machine order (PR6): the last panel payload, so a drag / ↑ ↓ can
+// reorder locally and re-render without a fetch; the id being dragged,
+// so the 60s refresh never resets a drag in progress; and a one-shot
+// sort status shown next to the cards.
+let lastPanelData = null;
+let draggingId = null;
+let sortMsg = "";
+let sortMsgError = false;
+let sortSaving = false;
 
 document.addEventListener("click", (event) => {
   const button = event.target.closest("button");
@@ -46,6 +55,10 @@ document.addEventListener("click", (event) => {
     }
     const name = document.querySelector("#machine-name");
     if (name) name.focus({ preventScroll: true });
+  } else if (button.dataset.moveUp) {
+    moveMachine(button.dataset.moveUp, -1);
+  } else if (button.dataset.moveDown) {
+    moveMachine(button.dataset.moveDown, 1);
   } else if (button.id === "refresh") {
     refresh();
   } else if (button.id === "logout") {
@@ -59,6 +72,39 @@ document.addEventListener("click", (event) => {
   } else if (button.dataset.pause) {
     toggleProbe(button.dataset.pause, button.dataset.paused === "1");
   }
+});
+
+// Drag sorting: only the ⠿ handle starts a drag, so chart panning and
+// text selection are unaffected. Drop reorders locally, re-renders, and
+// saves; a failed save reverts to the server order (see saveOrder).
+document.addEventListener("dragstart", (event) => {
+  const handle = event.target && event.target.closest ? event.target.closest(".drag-handle") : null;
+  if (!handle) return;
+  draggingId = handle.dataset.drag;
+  event.dataTransfer.effectAllowed = "move";
+  try { event.dataTransfer.setData("text/plain", draggingId); } catch { /* drag still works without data */ }
+  document.querySelector(`.card[data-machine-id="${CSS.escape(draggingId)}"]`)?.classList.add("dragging");
+});
+document.addEventListener("dragend", () => {
+  draggingId = null;
+  document.querySelectorAll(".card.dragging, .card.drag-over").forEach((el) => el.classList.remove("dragging", "drag-over"));
+});
+document.addEventListener("dragover", (event) => {
+  const card = event.target && event.target.closest ? event.target.closest(".card[data-machine-id]") : null;
+  if (!draggingId || !card) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = "move";
+  document.querySelectorAll(".card.drag-over").forEach((el) => el.classList.remove("drag-over"));
+  card.classList.add("drag-over");
+});
+document.addEventListener("drop", (event) => {
+  const card = event.target && event.target.closest ? event.target.closest(".card[data-machine-id]") : null;
+  if (!draggingId || !card) return;
+  event.preventDefault();
+  const targetId = card.dataset.machineId;
+  const dragged = draggingId;
+  draggingId = null;
+  if (targetId !== dragged) reorderTo(dragged, targetId);
 });
 
 // Keep adminOpen in sync when the user opens/closes the admin <details>
@@ -109,6 +155,7 @@ document.addEventListener("submit", (event) => {
 refresh();
 
 async function refresh() {
+  if (draggingId) return;
   if (!skipCapture) {
     captureDraft();
     openInstalls = new Set([...document.querySelectorAll(".install-box[open]")].map((el) => el.dataset.machine));
@@ -272,8 +319,59 @@ function stopPolling() {
 }
 
 function adminBusy() {
+  if (draggingId || sortSaving) return true;
   const el = document.activeElement;
   return Boolean(el && el.closest && el.closest("#add-machine, #targets, .install-box, .inventory-form"));
+}
+
+// Reorder helpers: mutate the cached payload, re-render (charts remount),
+// then persist. The server is the source of truth — a failed save
+// refreshes from the server, which reverts the local move.
+function currentOrder() {
+  return (lastPanelData?.machines || []).map((machine) => machine.id);
+}
+function reorderTo(draggedId, targetId) {
+  if (!lastPanelData) return;
+  const machines = lastPanelData.machines.slice();
+  const from = machines.findIndex((machine) => machine.id === draggedId);
+  const to = machines.findIndex((machine) => machine.id === targetId);
+  if (from < 0 || to < 0 || from === to) return;
+  const [moved] = machines.splice(from, 1);
+  machines.splice(to, 0, moved);
+  lastPanelData = { ...lastPanelData, machines };
+  renderPanel(lastPanelData);
+  saveOrder(currentOrder());
+}
+function moveMachine(id, delta) {
+  if (!lastPanelData) return;
+  const machines = lastPanelData.machines.slice();
+  const index = machines.findIndex((machine) => machine.id === id);
+  const next = index + delta;
+  if (index < 0 || next < 0 || next >= machines.length) return;
+  [machines[index], machines[next]] = [machines[next], machines[index]];
+  lastPanelData = { ...lastPanelData, machines };
+  renderPanel(lastPanelData);
+  saveOrder(currentOrder());
+}
+async function saveOrder(ids) {
+  if (sortSaving) return;
+  sortSaving = true;
+  const result = await api("/api/admin/machines/order", {
+    method: "PUT",
+    body: JSON.stringify({ ids }),
+  });
+  sortSaving = false;
+  if (!result.response.ok) {
+    sortMsg = `排序没保存：${errorText(result.data.error)}`;
+    sortMsgError = true;
+    skipCapture = true;
+    refresh();
+    return;
+  }
+  sortMsg = "已保存排序";
+  sortMsgError = false;
+  skipCapture = true;
+  refresh();
 }
 
 function captureDraft() {
@@ -340,6 +438,11 @@ function renderMessage(text) {
 }
 
 function renderPanel(data) {
+  lastPanelData = data;
+  const sortStatus = sortMsg;
+  const sortStatusError = sortMsgError;
+  sortMsg = "";
+  sortMsgError = false;
   const targetLine = data.targets.length
     ? data.targets.map((target) => `${ispName(target.isp)} ${target.host}:${target.port ?? 80}`).join(" · ")
     : "还没有共用探测目标";
@@ -368,6 +471,8 @@ function renderPanel(data) {
         <p class="hint">三条线在同一张图上。时间刻度在图下，横轴只覆盖已有采样，最长 3 天。纵轴按常见延迟，尖峰标在顶边。点「完整纵轴」看全部高度。滚轮缩放，拖动平移，下方时间条选区间，双击回到全部。阴影是新加坡时间 19:00–23:00。</p>
         <p class="hint">把鼠标移到图上（手机上点一下图），会显示该时刻三网的真实数值；点顶边的尖峰标记，会显示该尖峰的时间、运营商和真实数值。曲线经过 3 点平均轻微平滑，便于看清趋势；鼠标悬停 / 点按显示的是该时刻三网的真实 5 分钟桶数值，尖峰标记显示真实尖峰值。</p>
       </details>
+      <p class="hint sort-hint">拖动卡片左边的 ⠿，或点 ↑ ↓ 调整机器顺序，松手自动保存；总览表里也能点 ↑ ↓。</p>
+      ${sortStatus ? `<p class="sort-msg${sortStatusError ? " error" : ""}" role="status">${esc(sortStatus)}</p>` : ""}
       ${body(data)}
       ${adminHtml(data)}
     </div>`;
@@ -481,7 +586,7 @@ function body(data) {
     return `<section class="empty"><h2>还没有机器</h2><p>点右上角「添加机器」，填名称、公网 IPv4 和角色。没有采样时曲线留空，不会画成 0 ms。</p></section>`;
   }
   if (view === "table") return overviewTable(data);
-  return `<div class="stack">${data.machines.map((machine) => machineCard(machine)).join("")}</div>`;
+  return `<div class="stack">${data.machines.map((machine, index) => machineCard(machine, index, data.machines.length)).join("")}</div>`;
 }
 
 function blankMachineDraft() {
@@ -739,12 +844,15 @@ function currentValuesHtml(machine) {
   return `<p class="current-values">${parts}</p>`;
 }
 
-function machineCard(machine) {
+function machineCard(machine, index = 0, total = 1) {
   const notes = machineNotes(machine);
   const role = machine.role || "direct";
   const chart = `
     <div class="chart-host" data-chart="${esc(machine.id)}"></div>`;
   const purity = showsPurity(role) ? purityHtml(machine) : "";
+  // Route is secondary: it sits below interconnect and purity (PR6),
+  // not right under the chart. Content unchanged — verdict + exception
+  // chips + the collapsed 12-row table, just lower in the card.
   const route = showsRoute(role) ? routeHtml(machine) : "";
   const interconnect = showsInterconnect(role) ? interconnectHtml(machine) : "";
   // Product basic info is prominent, not footer text: plan name + price +
@@ -754,6 +862,11 @@ function machineCard(machine) {
   const inventory = inventoryHtml(machine);
   const head = `
       <div class="card-head">
+        <div class="card-sort">
+          <span class="drag-handle" draggable="true" data-drag="${esc(machine.id)}" title="拖动排序" aria-label="拖动排序" role="button" tabindex="0">⠿</span>
+          <button type="button" class="move-btn" data-move-up="${esc(machine.id)}" aria-label="上移" ${index === 0 ? "disabled" : ""}>↑</button>
+          <button type="button" class="move-btn" data-move-down="${esc(machine.id)}" aria-label="下移" ${index === total - 1 ? "disabled" : ""}>↓</button>
+        </div>
         <div class="card-title">
           <h2>${esc(machine.name)} <span class="role-chip">${esc(roleName(role))}</span></h2>
           ${currentValuesHtml(machine)}
@@ -772,7 +885,10 @@ function machineCard(machine) {
         <p class="row-actions"><button type="button" data-pause="${esc(machine.id)}" data-paused="${machine.probe_paused ? "1" : "0"}">${machine.probe_paused ? "继续探测" : "暂停探测"}</button> <button type="button" data-delete="${esc(machine.id)}" data-name="${esc(machine.name)}">删除</button></p>
         ${installHtml(machine)}
       </footer>`;
-  return `<article class="card">${head}${inventory}${chart}${route}${interconnect}${purity}${footer}</article>`;
+  // Card order (PR6): header -> purity (top, compact dial + verdict +
+  // IPpure link) -> inventory -> chart -> interconnect -> route -> footer.
+  // Purity is one of the first things you see; route is secondary.
+  return `<article class="card" data-machine-id="${esc(machine.id)}">${head}${purity}${inventory}${chart}${interconnect}${route}${footer}</article>`;
 }
 
 function showsIp(role) {
@@ -800,7 +916,7 @@ const DAYPART_LABELS = { morning: "早间", afternoon: "午间", evening: "晚�
 function interconnectHtml(machine) {
   const info = machine.interconnect;
   if (!info || info.pending) {
-    return `<section class="interconnect"><h3>国际互联</h3><p class="hint">等待第一次国际互联探测。</p></section>`;
+    return `<section class="interconnect"><h3>国际互联</h3><p class="hint">等待第一次国际互联探测。</p><p class="hint ic-method">VPS → Vultr 测速点 TCP 443，每时段 12 次取平均；不是测网站/测速。</p></section>`;
   }
   const regions = (info.regions || []).slice().sort((a, b) => {
     if (typeof a.avg_ms !== "number") return 1;
@@ -820,6 +936,7 @@ function interconnectHtml(machine) {
   return `<section class="interconnect"><h3>国际互联</h3>
     <div class="ic-bars">${bars}</div>
     <div class="ic-foot"><span class="daypart-dots">${dots}</span>${hint}</div>
+    <p class="hint ic-method">VPS → Vultr 测速点 TCP 443，每时段 12 次取平均；不是测网站/测速。</p>
   </section>`;
 }
 
@@ -909,7 +1026,7 @@ function roleHint(role) {
 
 function overviewTable(data) {
   const rows = data.machines
-    .map((machine) => {
+    .map((machine, index) => {
       const cells = ISPS.map((isp) => `<td class="lat-cell" style="--swatch:${isp.color}">${esc(latestText(machine.series[isp.key] || []))}</td>`).join("");
       const role = machine.role || "direct";
       const purityCell = showsPurity(role) ? esc(purityText(machine)) : "—";
@@ -918,7 +1035,7 @@ function overviewTable(data) {
       const ipCell = showsIp(role)
         ? `${esc(machine.public_ipv4 || "—")}<div>${itdogHtml(machine)}</div>`
         : "—";
-      return `<tr><td>${esc(machine.name)} <span class="role-chip">${esc(roleName(role))}</span>${installHtml(machine)}</td>${cells}<td>${lineCell}</td><td>${interconnectCell}</td><td>${purityCell}</td><td>${esc(statusText(machine))}</td><td>${esc(failRate(machine))}</td><td>${esc(localTime(machine.last_seen_at))}</td><td>${ipCell}</td></tr>`;
+      return `<tr><td>${esc(machine.name)} <span class="role-chip">${esc(roleName(role))}</span> <button type="button" class="move-btn" data-move-up="${esc(machine.id)}" aria-label="上移" ${index === 0 ? "disabled" : ""}>↑</button><button type="button" class="move-btn" data-move-down="${esc(machine.id)}" aria-label="下移" ${index === data.machines.length - 1 ? "disabled" : ""}>↓</button>${installHtml(machine)}</td>${cells}<td>${lineCell}</td><td>${interconnectCell}</td><td>${purityCell}</td><td>${esc(statusText(machine))}</td><td>${esc(failRate(machine))}</td><td>${esc(localTime(machine.last_seen_at))}</td><td>${ipCell}</td></tr>`;
     })
     .join("");
   return `
@@ -958,7 +1075,7 @@ function purityHtml(machine) {
   const lines = purityLines(machine);
   const score = purity.fraud_score;
   if (score == null) {
-    return `<div class="purity"><span class="section-label">纯净度</span><div class="chips">${lines.map((line) => `<span class="chip">${esc(line)}</span>`).join("")}</div></div>`;
+    return `<div class="purity purity-top"><span class="section-label">纯净度</span><div class="chips">${lines.map((line) => `<span class="chip">${esc(line)}</span>`).join("")}</div><a class="purity-link" href="https://my.ippure.com/" target="_blank" rel="noopener noreferrer">去 IPpure 查看 ↗</a></div>`;
   }
   const ip = detail.ip || purity.ip || "";
   const residential = flag(detail.isResidential ?? purity.is_residential);
@@ -977,7 +1094,7 @@ function purityHtml(machine) {
   const frac = Math.max(0, Math.min(100, Number(score))) / 100;
   const circ = 2 * Math.PI * 26;
   const dash = (frac * circ).toFixed(1);
-  return `<div class="purity"><span class="section-label">纯净度</span>
+  return `<div class="purity purity-top"><span class="section-label">纯净度</span>
     <div class="purity-dial" style="--band:${color}" role="img" aria-label="纯净度分数 ${esc(formatScore(score))}，${esc(band)}">
       <svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true">
         <circle cx="32" cy="32" r="26" fill="none" stroke="var(--line)" stroke-width="6" />
@@ -987,6 +1104,7 @@ function purityHtml(machine) {
       <span class="purity-score">${esc(formatScore(score))}</span>
     </div>
     <div class="purity-verdict"><span class="purity-band">${esc(band)}</span><span class="purity-note">越低越干净</span></div>
+    <a class="purity-link" href="https://my.ippure.com/" target="_blank" rel="noopener noreferrer">去 IPpure 查看 ↗</a>
     <div class="purity-facts">${facts.filter(Boolean).map((fact) => `<span class="chip">${esc(fact)}</span>`).join("")}</div>
   </div>`;
 }
@@ -1132,6 +1250,7 @@ function errorText(code) {
     invalid_role: "角色无效。",
     invalid_inventory: "套餐信息无效。请检查日期、费用和文字。",
     invalid_route: "线路跳点无效。",
+    invalid_order: "排序无效：机器列表不完整或有未知机器。",
     invalid_pause: "暂停状态无效。",
     unauthorized: "登录已失效，请重新进入。",
     not_found: "没有找到这台机器。",
