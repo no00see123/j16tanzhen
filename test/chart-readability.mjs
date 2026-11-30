@@ -135,7 +135,7 @@ function element(className) {
       const queue = [...this.children];
       while (queue.length) {
         const node = queue.shift();
-        if (selector === ".lane-summary" && node.className === "lane-summary") return node;
+        if ((selector === ".lane-summary" || selector === ".axis-note") && (node.className === "lane-summary" || node.className === "axis-note")) return node;
         queue.push(...(node.children || []));
       }
       return null;

@@ -24,6 +24,7 @@ let skipCapture = false;
 let openInstalls = new Set();
 let openInstallFor = null;
 let openInventory = new Set();
+let adminOpen = false;
 
 document.addEventListener("click", (event) => {
   const button = event.target.closest("button");
@@ -32,6 +33,15 @@ document.addEventListener("click", (event) => {
     view = button.dataset.view;
     sessionStorage.setItem("j16-view", view);
     refresh();
+  } else if (button.id === "add-machine-top") {
+    adminOpen = true;
+    const admin = document.querySelector(".admin");
+    if (admin) {
+      admin.open = true;
+      admin.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+    const name = document.querySelector("#machine-name");
+    if (name) name.focus({ preventScroll: true });
   } else if (button.id === "refresh") {
     refresh();
   } else if (button.id === "logout") {
@@ -46,6 +56,14 @@ document.addEventListener("click", (event) => {
     toggleProbe(button.dataset.pause, button.dataset.paused === "1");
   }
 });
+
+// Keep adminOpen in sync when the user opens/closes the admin <details>
+// directly, so a 60s refresh does not reopen a panel they just closed.
+document.addEventListener("toggle", (event) => {
+  if (event.target && event.target.classList && event.target.classList.contains("admin")) {
+    adminOpen = event.target.open;
+  }
+}, true);
 
 document.addEventListener("change", (event) => {
   if (event.target.name !== "role") return;
@@ -329,6 +347,7 @@ function renderPanel(data) {
           <p class="sub">最长显示近 3 天</p>
         </div>
         <div class="toolbar">
+          <button type="button" class="primary" id="add-machine-top">＋ 添加机器</button>
           <button type="button" data-view="chart" aria-pressed="${view === "chart"}">曲线</button>
           <button type="button" data-view="table" aria-pressed="${view === "table"}">总览表</button>
           <button type="button" id="refresh">刷新</button>
@@ -361,7 +380,7 @@ function adminHtml(data) {
   const machine = draft?.machine;
   const values = targetValues(data);
   return `
-    <details class="card admin">
+    <details class="card admin" ${adminOpen ? "open" : ""}>
       <summary>机器和探测目标</summary>
       <p class="error">${esc(formError)}</p>
       <form id="add-machine">
@@ -455,7 +474,7 @@ function targetValues(data) {
 
 function body(data) {
   if (data.machines.length === 0) {
-    return `<section class="empty"><h2>还没有机器</h2><p>在上面添加名称、公网 IPv4 和角色。没有采样时曲线留空，不会画成 0 ms。</p></section>`;
+    return `<section class="empty"><h2>还没有机器</h2><p>点右上角「添加机器」，填名称、公网 IPv4 和角色。没有采样时曲线留空，不会画成 0 ms。</p></section>`;
   }
   if (view === "table") return overviewTable(data);
   return `<div class="stack">${data.machines.map((machine) => machineCard(machine)).join("")}</div>`;
@@ -532,6 +551,32 @@ function inventoryFields(values, prefix) {
     </div>`;
 }
 
+// Days from today (SGT calendar day) to the expiry date. Same day basis as
+// the server's expiryMark: negative = overdue.
+function daysLeft(expiresOn) {
+  if (!expiresOn) return null;
+  const parts = String(expiresOn).split("-").map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return null;
+  const expiry = Date.UTC(parts[0], parts[1] - 1, parts[2]);
+  const now = new Date(Date.now() + 8 * 3600 * 1000);
+  const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  return Math.round((expiry - today) / 86400000);
+}
+
+function fmtFee(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "";
+  return String(Math.round(n * 100) / 100);
+}
+
+// Inventory as a visual, in priority order (PR3 clarification):
+// 1. WHAT machine — the full plan name, prominent (it is the identity).
+// 2. WHEN to renew — days-left as a large countdown number, urgency-coloured
+//    (quiet >30d, amber <=30d, red expired), plus the actual date.
+// 3. PRICE — the fee as a big monthly number (annual fee shows its monthly
+//    equivalent + the yearly total as a note), prominent at a glance.
+// CPU, memory and traffic are secondary, small and quiet underneath.
+// Nothing is dropped; the edit form is unchanged.
 function inventoryHtml(machine) {
   const saved = machine.inventory || {};
   const edited = draft?.inventoryEdits?.[machine.id];
@@ -546,9 +591,45 @@ function inventoryHtml(machine) {
   };
   const lines = Array.isArray(saved.lines) ? saved.lines : [];
   const open = openInventory.has(machine.id);
+  let visual = "";
+  if (lines.length) {
+    const days = daysLeft(saved.expires_on);
+    const mark = saved.expiry_mark || null;
+    let countdown = "";
+    if (days != null) {
+      const cls = mark === "expired" ? "expired" : mark === "soon" ? "soon" : "ok";
+      const num = mark === "expired" ? String(-days) : String(days);
+      const unit = mark === "expired" ? "天前过期" : days === 0 ? "今天到期" : "天后到期";
+      countdown = `<div class="inv-countdown ${cls}"><span class="inv-days">${esc(num)}</span><span class="inv-days-unit">${unit}</span><span class="inv-exp-date">到期 ${esc(saved.expires_on)}</span></div>`;
+    }
+    // Price is top tier too (PR3 clarification #2): a big monthly number,
+    // with the annual total kept as the small note when the fee is yearly.
+    let fee = "";
+    if (saved.fee_amount != null && saved.fee_period) {
+      if (saved.fee_period === "year" && saved.monthly_equivalent != null) {
+        fee = `<div class="inv-price"><span class="inv-price-num">${esc(fmtFee(saved.monthly_equivalent))}</span><span class="inv-price-unit">/月</span><span class="inv-price-note">年付 ${esc(fmtFee(saved.fee_amount))}</span></div>`;
+      } else {
+        fee = `<div class="inv-price"><span class="inv-price-num">${esc(fmtFee(saved.fee_amount))}</span><span class="inv-price-unit">/月</span><span class="inv-price-note">每月付</span></div>`;
+      }
+    }
+    const specs = [];
+    if (saved.cpu) specs.push(["CPU", saved.cpu]);
+    if (saved.memory) specs.push(["内存", saved.memory]);
+    if (saved.traffic) specs.push(["流量", saved.traffic]);
+    visual = `<div class="inv-visual">
+      <div class="inv-id">
+        ${saved.plan_name ? `<span class="inv-plan">${esc(saved.plan_name)}</span>` : ""}
+      </div>
+      ${fee}
+      ${countdown}
+    </div>
+    ${specs.length ? `<div class="inv-specs">${specs.map(([label, value]) => `<span class="inv-spec"><span class="inv-spec-label">${esc(label)}</span><span class="inv-spec-value">${esc(value)}</span></span>`).join("")}</div>` : ""}`;
+  } else {
+    visual = `<p class="hint">套餐信息还没填。不影响延迟、回程和纯净度。</p>`;
+  }
   return `
     <section class="inventory">
-      ${lines.length ? `<p class="inventory-line">${esc(lines.join(" · "))}</p>` : `<p class="hint">套餐信息还没填。不影响延迟、回程和纯净度。</p>`}
+      ${visual}
       <details class="inventory-edit" data-machine="${esc(machine.id)}" ${open ? "open" : ""}>
         <summary>${lines.length ? "修改套餐" : "填写套餐"}</summary>
         <form class="inventory-form" data-machine="${esc(machine.id)}">
@@ -651,15 +732,36 @@ function showsInterconnect(role) {
   return role === "direct";
 }
 
+// Interconnect as a visual: 5 regions as horizontal bars, sorted fastest
+// first, bar length (and the fastest region's colour) encoding the discrete
+// point value — not a time series, so bars are appropriate here, unlike the
+// latency chart. Dayparts are dots: filled = measured, hollow = not yet.
+const DAYPART_LABELS = { morning: "早间", afternoon: "午间", evening: "晚高峰", late: "深夜" };
+
 function interconnectHtml(machine) {
   const info = machine.interconnect;
   if (!info || info.pending) {
     return `<section class="interconnect"><h3>国际互联</h3><p class="hint">等待第一次国际互联探测。</p></section>`;
   }
-  const row = info.regions.map((region) => `<span class="chip">${esc(region.label)} ${esc(region.text)}</span>`).join("");
-  const windows = info.daypart_labels?.length ? `<p class="meta">已测时段：${esc(info.daypart_labels.join("、"))}</p>` : "";
-  const hint = info.hint ? `<p class="hint">${esc(info.hint)}</p>` : "";
-  return `<section class="interconnect"><h3>国际互联</h3><p class="interconnect-row">${row}</p>${windows}${hint}</section>`;
+  const regions = (info.regions || []).slice().sort((a, b) => {
+    if (typeof a.avg_ms !== "number") return 1;
+    if (typeof b.avg_ms !== "number") return -1;
+    return a.avg_ms - b.avg_ms;
+  });
+  const max = Math.max(0, ...regions.map((r) => (typeof r.avg_ms === "number" ? r.avg_ms : 0)));
+  const bars = regions.map((region, index) => {
+    const ok = typeof region.avg_ms === "number";
+    const width = ok && max > 0 ? Math.max(4, Math.round((region.avg_ms / max) * 100)) : 0;
+    const cls = !ok ? "failed" : index === 0 ? "fastest" : "";
+    return `<div class="ic-row ${cls}"><span class="ic-label">${esc(region.label)}</span><span class="ic-track"><span class="ic-fill" style="width:${width}%"></span></span><span class="ic-val">${esc(region.text)}</span></div>`;
+  }).join("");
+  const measured = new Set(info.dayparts || []);
+  const dots = Object.entries(DAYPART_LABELS).map(([id, label]) => `<span class="daypart-dot${measured.has(id) ? " measured" : ""}"><span class="dot"></span>${esc(label)}</span>`).join("");
+  const hint = info.hint ? `<span class="ic-hint-badge">⚠ ${esc(String(info.hint).replace(/。$/, ""))}</span>` : "";
+  return `<section class="interconnect"><h3>国际互联</h3>
+    <div class="ic-bars">${bars}</div>
+    <div class="ic-foot"><span class="daypart-dots">${dots}</span>${hint}</div>
+  </section>`;
 }
 
 function backtraceSummary(rows) {
@@ -781,13 +883,53 @@ function itdogHtml(machine) {
   return `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">ITDOG TCP Ping</a>`;
 }
 
+// Purity as a visual: a 0-100 score dial (a rating, so a gauge IS the right
+// visual here — unlike latency, which must stay a chart), coloured by band,
+// plus quiet fact chips. Every field from purityLines is kept.
+function purityBandColor(score) {
+  if (score <= 25) return "var(--ok)";
+  if (score <= 50) return "var(--accent-strong)";
+  if (score <= 75) return "var(--warn)";
+  return "var(--bad)";
+}
+
 function purityHtml(machine) {
+  const purity = machine.purity || {};
+  const detail = purity.detail || {};
   const lines = purityLines(machine);
-  const score = (machine.purity || {}).fraud_score;
-  return `<div class="purity"><span class="section-label">纯净度</span><div class="chips">${lines.map((line) => {
-    const risky = score != null && score > 75 && line.startsWith("分数 ");
-    return `<span class="chip${risky ? " exception-chip" : ""}">${esc(line)}</span>`;
-  }).join("")}</div></div>`;
+  const score = purity.fraud_score;
+  if (score == null) {
+    return `<div class="purity"><span class="section-label">纯净度</span><div class="chips">${lines.map((line) => `<span class="chip">${esc(line)}</span>`).join("")}</div></div>`;
+  }
+  const ip = detail.ip || purity.ip || "";
+  const residential = flag(detail.isResidential ?? purity.is_residential);
+  const broadcast = flag(detail.isBroadcast ?? purity.is_broadcast);
+  const asn = detail.asn || purity.asn;
+  const org = detail.asOrganization || purity.as_organization;
+  const geo = [detail.country || detail.countryCode, detail.city].filter(Boolean).join(" ");
+  const facts = [];
+  if (ip) facts.push(`IP ${ip}`);
+  facts.push(residential === true ? "住宅" : residential === false ? "非住宅" : null);
+  facts.push(broadcast === true ? "广播地址" : broadcast === false ? "非广播" : null);
+  if (asn || org) facts.push(`ASN ${[asn, org].filter(Boolean).join(" ")}`);
+  if (geo) facts.push(geo);
+  const band = purityBand(score);
+  const color = purityBandColor(score);
+  const frac = Math.max(0, Math.min(100, Number(score))) / 100;
+  const circ = 2 * Math.PI * 26;
+  const dash = (frac * circ).toFixed(1);
+  return `<div class="purity"><span class="section-label">纯净度</span>
+    <div class="purity-dial" style="--band:${color}" role="img" aria-label="纯净度分数 ${esc(formatScore(score))}，${esc(band)}">
+      <svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true">
+        <circle cx="32" cy="32" r="26" fill="none" stroke="var(--line)" stroke-width="6" />
+        <circle cx="32" cy="32" r="26" fill="none" stroke="${color}" stroke-width="6" stroke-linecap="round"
+          stroke-dasharray="${dash} ${circ.toFixed(1)}" transform="rotate(-90 32 32)" />
+      </svg>
+      <span class="purity-score">${esc(formatScore(score))}</span>
+    </div>
+    <div class="purity-verdict"><span class="purity-band">${esc(band)}</span><span class="purity-note">越低越干净</span></div>
+    <div class="purity-facts">${facts.filter(Boolean).map((fact) => `<span class="chip">${esc(fact)}</span>`).join("")}</div>
+  </div>`;
 }
 
 function purityText(machine) {
