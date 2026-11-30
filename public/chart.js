@@ -11,7 +11,7 @@
   const AXIS_H = 22;
   const RULER_H = 32;
   const CANVAS_H = PLOT_BOTTOM + AXIS_H + RULER_H;
-  const MAX_SPIKE_LABELS = 4;
+  const MAX_SPIKE_LABELS = 6;
   const SPIKE_LABEL_GAP = 76;
   const SPIKE_CLUSTER_GAP = 28;
 
@@ -257,9 +257,14 @@
       // Jitter band (half-IQR around the smoothed line), then faint raw
       // polyline, then the smoothed centre line. No area fill.
       if (local) drawBand(ctx, points, smoothed, local.jitter, xOf, yOf, isp.line, bucketMs);
+      // Raw line: off-scale spikes are NOT skipped. They are drawn clamped
+      // to the top edge (yOf(scale.max) = plotTop), so a 1000+ ms jump is a
+      // visible excursion in the line, not a flat line + triangle. The value
+      // itself is never capped: spike markers, labels and tooltip show the
+      // true ms. Smoothed line below still breaks at spikes.
       strokeSegments(ctx, segmentsFor(points, (point) => {
-        if (!isDrawable(point, scale)) return null;
-        return yOf(point.avg_ms);
+        if (!isRawDrawable(point)) return null;
+        return yOf(clampToScale(point.avg_ms, scale));
       }, bucketMs, xOf), { color: isp.line, width: 1, alpha: 0.30 });
       strokeSegments(ctx, segmentsFor(points, (_point, index) => (
         smoothed[index] == null ? null : yOf(smoothed[index])
@@ -280,6 +285,10 @@
     }
     const clusters = clusterSpikes(spikes, SPIKE_CLUSTER_GAP);
     state.clusters = clusters;
+    // Spike stems: a short vertical stem at each spike's true time, from the
+    // top edge down, so the clamped excursion in the line is unmistakable
+    // even where the 1px raw line is faint.
+    drawSpikeStems(ctx, clusters, layout);
     for (const cluster of clusters) markSpike(ctx, cluster.x, layout.plotTop, cluster.color);
     drawSpikeLabels(ctx, layout, labelSpikes(clusters, SPIKE_LABEL_GAP, MAX_SPIKE_LABELS));
     drawCrosshair(ctx, layout, state, scale, yOf, xOf);
@@ -342,7 +351,8 @@
     ctx.strokeStyle = "#16181d";
     ctx.lineJoin = "round";
     for (const label of labels) {
-      const text = String(Math.round(label.value));
+      const isp = ISPS.find((item) => item.key === label.isp);
+      const text = isp ? `${isp.name}${Math.round(label.value)}` : String(Math.round(label.value));
       const half = ctx.measureText(text).width / 2 + 2;
       const x = clamp(label.x, layout.padL + half, layout.width - layout.padR - half);
       const y = layout.plotTop - 6;
@@ -535,10 +545,56 @@
 
   // A bucket is drawable when it has a numeric average, is not a whole-bucket
   // failure, and (in typical mode) is not off-scale. Gaps stay gaps.
+  // NOTE: this is only for the smoothed line / jitter band. The RAW line
+  // must not use it — see isRawDrawable / clampToScale below.
   function isDrawable(point, scale) {
     if (!point || typeof point.avg_ms !== "number") return false;
     if (point.total > 0 && point.fail === point.total) return false;
     return !isOffScale(point.avg_ms, scale);
+  }
+
+  // Raw-line drawable: numeric and not a whole-bucket failure. Off-scale
+  // spikes ARE drawable — clamped, never skipped (PR5 fix).
+  function isRawDrawable(point) {
+    if (!point || typeof point.avg_ms !== "number") return false;
+    if (point.total > 0 && point.fail === point.total) return false;
+    return true;
+  }
+
+  // Clamp a raw value to the visible axis for DRAWING only. The returned
+  // value is the top edge in typical mode (a spike excursion), the true
+  // value in full mode. Never use this for labels, tooltips or the scale.
+  function clampToScale(value, scale) {
+    if (!scale || scale.mode === "full") return value;
+    return Math.min(value, scale.max);
+  }
+
+  // Off-scale points in the visible window, as spike stems: each carries
+  // its TRUE value plus the axis value it is clamped to for drawing.
+  function spikeStemsFor(rows, scale) {
+    const stems = [];
+    for (const row of rows || []) {
+      const point = row.point;
+      if (!point || typeof point.avg_ms !== "number") continue;
+      if (point.total > 0 && point.fail === point.total) continue;
+      if (isOffScale(point.avg_ms, scale)) {
+        stems.push({ isp: row.isp, t: point.t, value: point.avg_ms, clampedTo: scale.max });
+      }
+    }
+    return stems;
+  }
+
+  function drawSpikeStems(ctx, clusters, layout) {
+    ctx.save();
+    for (const cluster of clusters) {
+      ctx.strokeStyle = cluster.color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(cluster.x, layout.plotTop);
+      ctx.lineTo(cluster.x, layout.plotTop + 14);
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   // Display-only 3-point centred moving average (chart-design §3). Returns
@@ -717,14 +773,14 @@
   }
 
   function spikeHit(state, x, y) {
-    if (!state.clusters || y > PLOT_TOP + 14) return null;
+    if (!state.clusters || y > PLOT_TOP + 20) return null;
     let best = null;
     let bestDx = Infinity;
     for (const cluster of state.clusters) {
       const dx = Math.abs(cluster.x - x);
       if (dx < bestDx) { bestDx = dx; best = cluster; }
     }
-    return bestDx <= 14 ? best : null;
+    return bestDx <= 16 ? best : null;
   }
 
   function hoverTimeText(ms) {
@@ -794,12 +850,15 @@
     tooltip.style.top = "8px";
   }
 
+  // Largest spikes first, but the single largest spike in the window is
+  // ALWAYS labelled — it must never be silently dropped because 4-6 other
+  // labels already filled the limit (PR5: a 1200 ms spike is the news).
   function labelSpikes(clusters, gap, limit) {
     const chosen = [];
     const sorted = clusters.slice().sort((a, b) => b.value - a.value);
     for (const cluster of sorted) {
       if (chosen.length >= limit) break;
-      if (chosen.some((item) => Math.abs(item.x - cluster.x) < gap)) continue;
+      if (chosen.length > 0 && chosen.some((item) => Math.abs(item.x - cluster.x) < gap)) continue;
       chosen.push(cluster);
     }
     return chosen.sort((a, b) => a.x - b.x);
@@ -860,5 +919,5 @@
     return mode === "full" ? fullScale(visible) : typicalScale(visible);
   }
 
-  window.J16Chart = { mount, scaleFor, timeTicks, labelSpikes, clusterSpikes, findNearestPoint, smoothSeries, yTicks, eveningDeltaFor };
+  window.J16Chart = { mount, scaleFor, timeTicks, labelSpikes, clusterSpikes, findNearestPoint, smoothSeries, yTicks, eveningDeltaFor, clampToScale, spikeStemsFor, isOffScale };
 })();

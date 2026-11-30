@@ -162,8 +162,11 @@ sandbox.J16Chart.mount(host, {
 const timeLabels = texts.filter((item) => /^\d{1,2}:\d{2}$/.test(item.text) || /^\d{1,2}\/\d{1,2} \d{2}:\d{2}$/.test(item.text));
 assert(timeLabels.length >= 4, `time axis has ${timeLabels.length} labels`);
 assert(timeLabels.every((item) => item.y > 200), "time labels must sit under the plot");
-const valueLabels = texts.filter((item) => Number(item.text) >= 1000);
-assert(valueLabels.length > 0 && valueLabels.length <= 4, `spike value labels ${valueLabels.length}`);
+// Spike labels now read "联通1200" (ISP + true value, PR5) and the limit is
+// 6, not 4 — the largest spike must never be dropped. Parse the trailing number.
+const spikeValueOf = (text) => { const m = /\d+$/.exec(String(text)); return m ? Number(m[0]) : NaN; };
+const valueLabels = texts.filter((item) => spikeValueOf(item.text) >= 1000);
+assert(valueLabels.length > 0 && valueLabels.length <= 6, `spike value labels ${valueLabels.length}`);
 assert(valueLabels.every((item) => item.y < 30), "spike values must stay in the top gutter");
 assert(!texts.some((item) => Number(item.text) >= 300 && item.y > 180), "latency numbers must not cover the time axis");
 

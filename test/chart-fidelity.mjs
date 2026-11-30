@@ -201,4 +201,53 @@ const summary2 = host2.querySelector(".axis-note");
 assert(summary2 && /^纵轴 \d+-\d+ · 常见$/.test(summary2.textContent),
   `axis note must stay range-only even with an evening delta, got: ${summary2?.textContent}`);
 
+// 8. REGRESSION (PR5, user report 2026-11-30): a unicom spike over
+//    1000 ms among ~70 ms values must be VISIBLE, not a flat line + triangle.
+//    Fixture mirrors the HK card: telecom ~11, unicom ~71 with one 1200 ms
+//    bucket, mobile ~133 — here all three sit near 70 ms so the axis stays
+//    centred and the spike is the only off-scale point.
+const regBase = Array.from({ length: 60 }, (_, i) => 68 + (i % 5));
+const regUnicom = regBase.slice();
+regUnicom[30] = 1200;
+const regScale = scaleFor({
+  telecom: regBase,
+  unicom: regUnicom,
+  mobile: regBase.map((v) => v + 60),
+}, "typical");
+assert(regScale.max <= 450, `normal axis must stay centred, got max ${regScale.max} (was 0-438 on the HK card)`);
+assert(1200 > regScale.max, "the 1200 ms spike must be off the typical axis");
+assert(regScale.min === 0 || regScale.min > 0, "axis stays linear and shared");
+// (i) The spike draws as a clamped excursion to the top edge.
+const { clampToScale, spikeStemsFor, isOffScale } = sandbox.J16Chart;
+assert(isOffScale(1200, regScale), "1200 ms must be off-scale in typical mode");
+assert(clampToScale(1200, regScale) === regScale.max,
+  `spike must clamp to the axis top (${regScale.max}), got ${clampToScale(1200, regScale)}`);
+assert(clampToScale(70, regScale) === 70, "normal values are never clamped");
+const regRows = regUnicom.map((avg, i) => ({ isp: "unicom", point: { t: at(i), avg_ms: avg, total: 1, fail: 0 } }));
+const regStems = spikeStemsFor(regRows, regScale);
+assert(regStems.length === 1 && regStems[0].value === 1200 && regStems[0].clampedTo === regScale.max,
+  `exactly one spike stem, true value 1200, got ${JSON.stringify(regStems)}`);
+// (ii) The largest spike is always labelled, with ISP + true value — even
+//     when 6 other spikes already fill the label budget.
+const regClusters = clusterSpikes(
+  [1200, 515, 722, 784, 538, 600, 650].map((v, i) => ({ x: 100 + i * 40, value: v, color: "#d4522a", isp: "unicom", t: at(i) })),
+  28,
+);
+const regLabels = sandbox.J16Chart.labelSpikes(regClusters, 76, 6);
+assert(regLabels.some((c) => c.value === 1200 && c.isp === "unicom"),
+  `largest spike 1200 (unicom) must be labelled, got ${JSON.stringify(regLabels.map((c) => c.value))}`);
+// (iii) Full-scale mode still shows the true 1200 peak as a line peak.
+const regFull = scaleFor({ telecom: regBase, unicom: regUnicom, mobile: regBase }, "full");
+assert(regFull.max >= 1200 && !isOffScale(1200, regFull),
+  `full mode must reach the true peak, got max ${regFull.max}`);
+assert(clampToScale(1200, regFull) === 1200, "full mode must not clamp the spike");
+// Smoothing still breaks at the spike and never smears it.
+const regSmooth = smoothSeries(
+  regUnicom.slice(28, 33).map((avg, i) => ({ t: at(28 + i), avg_ms: avg })),
+  300000, regScale.max,
+);
+assert(regSmooth[2] === null, "smoothed line must break at the 1200 ms spike");
+assert(regSmooth[1] !== null && regSmooth[1] < 200 && regSmooth[3] !== null && regSmooth[3] < 200,
+  "spike must not smear into neighbours");
+
 console.log("chart fidelity: raw preserved, spikes true, scale linear, labels match");
