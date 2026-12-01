@@ -74,25 +74,25 @@ for (const cls of [".chart-tooltip", ".chips", ".chip", ".current-values", ".cha
   assert(cssCode.includes(cls), `missing CSS ${cls}`);
 }
 
-// PR2 hierarchy smoke test (source-level; app.js needs a DOM to run).
-// Card order: header -> chart -> route -> interconnect -> purity -> footer.
+// PR8 hierarchy smoke test (source-level; app.js needs a DOM to run).
+// Card order (user-confirmed): identity (vendor/role/status) ->
+// machine + package (name + expiry visible, the rest folded) ->
+// latency numbers + chart -> purity (its own module) ->
+// interconnect + route (one panel) -> delete/pause danger zone.
 const cardReturn = appCode.slice(appCode.indexOf("return `<article class=\"card\" data-machine-id="));
-assert(cardReturn.indexOf("${purity}") < cardReturn.indexOf("${inventory}"), "purity must come before inventory at the top of the card");
-assert(cardReturn.indexOf("${inventory}") < cardReturn.indexOf("${chart}"), "inventory must come before the chart");
-assert(cardReturn.indexOf("${chart}") < cardReturn.indexOf("${interconnect}"), "chart must come before interconnect");
-// (PR6 supersedes the old PR3 order: purity is now at the very top,
-// above inventory and the chart, so interconnect no longer precedes it.)
-// PR6: route is secondary — it now sits below interconnect and purity.
-assert(cardReturn.indexOf("${purity}") < cardReturn.indexOf("${route}"), "route must come after purity");
-assert(cardReturn.indexOf("${route}") < cardReturn.indexOf("${footer}"), "route must come before the supporting footer");
-assert(cardReturn.indexOf("${purity}") < cardReturn.indexOf("${footer}"), "purity must come before the supporting footer");
+assert(cardReturn.indexOf("${inventory}") < cardReturn.indexOf("${latency}"), "package module must come before the latency module");
+assert(cardReturn.indexOf("${latency}") < cardReturn.indexOf("${purity}"), "purity must come after the latency module, as its own module");
+assert(cardReturn.indexOf("${purity}") < cardReturn.indexOf("${netRoute}"), "interconnect + route must come after purity");
+assert(cardReturn.indexOf("${netRoute}") < cardReturn.indexOf("${footer}"), "the delete/pause danger zone must come last");
+assert(cardReturn.indexOf("${inventory}") < cardReturn.indexOf("${footer}"), "inventory visual must not be in the danger zone");
 const cardFn = appCode.slice(appCode.indexOf("function machineCard"), appCode.indexOf("function showsIp"));
 assert(!cardFn.includes('<p class="hint">${esc(roleHint(role))}</p>'), "the per-card role hint paragraph is gone (it lives in the add-machine form)");
 // Primary numbers are the biggest on the card: 28-32px in CSS.
 assert(/\.cv-num\s*\{[^}]*font-size:\s*clamp\(28px/.test(cssCode), "current-value numbers must be 28-32px");
-// Admin sits below the cards, collapsed by default; drafts still captured.
+// PR8: the "机器和探测目标" admin section moved to the top of the page,
+// above the cards, collapsed by default; drafts still captured.
 const panel = appCode.slice(appCode.indexOf("function renderPanel"), appCode.indexOf("function adminHtml"));
-assert(panel.indexOf("${body(data)}") < panel.indexOf("${adminHtml(data)}"), "cards must render before admin");
+assert(panel.indexOf("${adminHtml(data)}") < panel.indexOf("${body(data)}"), "admin must render before the cards");
 assert(appCode.includes('<details class="card admin" ${adminOpen ? "open" : ""}>'), "admin must be a <details>, collapsed by default (adminOpen false) and opened by the top button");
 assert(appCode.includes("captureDraft"), "draft capture must survive the admin move");
 // Table view: latency columns first.
@@ -142,7 +142,7 @@ assert(appCode.includes("费用（只填数字，如 7.99）"), "fee label must 
 // Saved inventory is prominent: it renders directly under the header,
 // before the chart — never only inside the footer input boxes.
 assert(cardReturn.indexOf("${inventory}") !== -1, "machine card must render the inventory visual");
-assert(cardReturn.indexOf("${inventory}") < cardReturn.indexOf("${chart}"), "inventory visual must come before the chart");
+assert(cardReturn.indexOf("${inventory}") < cardReturn.indexOf("${latency}"), "inventory visual must come before the latency module");
 assert(cardReturn.indexOf("${inventory}") < cardReturn.indexOf("${footer}"), "inventory visual must not be in the supporting footer");
 assert(!appCode.slice(appCode.indexOf("const footer ="), appCode.indexOf("return `<article")).includes("inventoryHtml"), "footer must not render the inventory visual any more");
 assert(cssCode.includes(".inv-msg"), "inline save feedback needs styling");
@@ -177,8 +177,10 @@ assert(appCode.includes("backtraceSummary"), "route verdict summary stays");
 assert(appCode.includes("全部 ${report.rows.length} 行回程"), "collapsed backtrace table stays");
 console.log("ui-pr1 PR6 checks passed");
 
-// PR6: purity at the very top, compact, with a quiet IPpure jump link.
-assert(appCode.includes("purity-top"), "purity must use the compact top strip");
+// PR8: purity is its own module after the latency module (no longer the
+// top strip mixed with the header), still a compact 48px dial with a
+// quiet IPpure jump link.
+assert(appCode.includes("purity-top"), "purity must keep the compact dial styling");
 assert(appCode.includes('href="https://my.ippure.com/"'), "purity needs an IPpure jump link to the official site");
 assert(appCode.includes('target="_blank"'), "the IPpure link must open in a new tab");
 assert(appCode.includes("去 IPpure 查看"), "the IPpure link text must say where it goes");
@@ -186,3 +188,17 @@ assert(!/iframe.*ippure|ippure.*iframe/i.test(appCode), "IPpure must be a link, 
 assert(cssCode.includes(".purity-top .purity-dial"), "top purity dial must be shrunk (48px)");
 assert(cssCode.includes(".purity-link"), "the IPpure link needs quiet muted styling");
 console.log("ui-pr1 PR6 purity-top checks passed");
+
+// PR8: card modules + danger zone (user-confirmed order).
+assert(appCode.includes("danger-zone"), "delete/pause must be an explicit danger zone, not a quiet footer");
+assert(appCode.includes("删除这台机器"), "danger zone must say what it deletes");
+assert(appCode.includes("data-copy-stop"), "the stop-probe command needs a copy button in the card");
+assert(appCode.includes("stop-cmd"), "the stop-probe command must live in the card, folded");
+assert(appCode.includes("pkill -f j16probe.py"), "the stop command must kill the probe process and remove its directory");
+assert(appCode.includes("inv-more"), "package basics other than name + expiry must fold away");
+assert(appCode.includes("net-route"), "interconnect + route must be one module");
+assert(appCode.includes("identity-meta"), "vendor/role/status module must show the machine IP");
+assert(cssCode.includes(".danger-zone"), "danger zone needs red-bordered styling");
+assert(cssCode.includes(".stop-cmd"), "stop command input needs styling");
+assert(cssCode.includes(".inv-more"), "folded package basics need styling");
+console.log("ui-pr1 PR8 checks passed");
