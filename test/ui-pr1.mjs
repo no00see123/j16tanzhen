@@ -88,7 +88,7 @@ assert(cardReturn.indexOf("${inventory}") < cardReturn.indexOf("${footer}"), "in
 const cardFn = appCode.slice(appCode.indexOf("function machineCard"), appCode.indexOf("function showsIp"));
 assert(!cardFn.includes('<p class="hint">${esc(roleHint(role))}</p>'), "the per-card role hint paragraph is gone (it lives in the add-machine form)");
 // Primary numbers are the biggest on the card: 28-32px in CSS.
-assert(/\.cv-num\s*\{[^}]*font-size:\s*clamp\(28px/.test(cssCode), "current-value numbers must be 28-32px");
+assert(/\.cv-num\s*\{[^}]*font-size:\s*36px/.test(cssCode), "current-value numbers must be 36px (PR9)");
 // PR8: the "机器和探测目标" admin section moved to the top of the page,
 // above the cards, collapsed by default; drafts still captured.
 const panel = appCode.slice(appCode.indexOf("function renderPanel"), appCode.indexOf("function adminHtml"));
@@ -146,7 +146,7 @@ assert(cardReturn.indexOf("${inventory}") < cardReturn.indexOf("${latency}"), "i
 assert(cardReturn.indexOf("${inventory}") < cardReturn.indexOf("${footer}"), "inventory visual must not be in the supporting footer");
 assert(!appCode.slice(appCode.indexOf("const footer ="), appCode.indexOf("return `<article")).includes("inventoryHtml"), "footer must not render the inventory visual any more");
 assert(cssCode.includes(".inv-msg"), "inline save feedback needs styling");
-assert(cssCode.includes(".inventory { margin: 0.5rem"), "inventory panel must be a raised panel under the header, not a footer note");
+assert(cssCode.includes(".inventory { margin: 12px"), "inventory panel must be a raised panel under the header, not a footer note");
 
 console.log("ui-pr1 tests passed");
 
@@ -168,7 +168,7 @@ assert(appCode.includes("VPS → Vultr 测速点 TCP 443"), "interconnect must s
 assert(appCode.includes("daypart-dot"), "compressed interconnect keeps the daypart dots");
 assert(appCode.includes("ic-hint-badge"), "compressed interconnect keeps the evening badge");
 assert(!/tpe-tw-ping|taiwan|taipei/i.test(appCode), "no Taiwan target may be invented in the frontend");
-assert(/\.ic-bars\s*\{[^}]*grid-template-columns:\s*1fr 1fr/.test(cssCode), "interconnect bars must be a 2-column grid on wide cards");
+assert(/\.ic-bars\s*\{[^}]*grid-template-columns:\s*repeat\(5,\s*1fr\)/.test(cssCode), "interconnect bars must be a 5-column row on wide cards (PR9)");
 assert(cssCode.includes("height: 6px"), "interconnect bars must be slimmer (6px)");
 assert(cssCode.includes(".ic-method"), "the interconnect method line needs styling");
 // Route content itself is untouched by the move: verdict + exceptions +
@@ -177,15 +177,14 @@ assert(appCode.includes("backtraceSummary"), "route verdict summary stays");
 assert(appCode.includes("全部 ${report.rows.length} 行回程"), "collapsed backtrace table stays");
 console.log("ui-pr1 PR6 checks passed");
 
-// PR8: purity is its own module after the latency module (no longer the
-// top strip mixed with the header), still a compact 48px dial with a
-// quiet IPpure jump link.
-assert(appCode.includes("purity-top"), "purity must keep the compact dial styling");
+// PR9: purity is the focus module — a 144px dial, 36px score, 20px
+// verdict word — with the IPpure report link at the bottom right.
+assert(appCode.includes("purity-top"), "purity must keep its own module");
 assert(appCode.includes('href="https://my.ippure.com/"'), "purity needs an IPpure jump link to the official site");
 assert(appCode.includes('target="_blank"'), "the IPpure link must open in a new tab");
-assert(appCode.includes("去 IPpure 查看"), "the IPpure link text must say where it goes");
+assert(appCode.includes("在 IPpure 查看完整报告"), "the IPpure link text must say where it goes");
 assert(!/iframe.*ippure|ippure.*iframe/i.test(appCode), "IPpure must be a link, never embedded or iframed");
-assert(cssCode.includes(".purity-top .purity-dial"), "top purity dial must be shrunk (48px)");
+assert(cssCode.includes(".purity-dial { position: relative; width: 144px"), "purity dial must be 144px (PR9)");
 assert(cssCode.includes(".purity-link"), "the IPpure link needs quiet muted styling");
 console.log("ui-pr1 PR6 purity-top checks passed");
 
@@ -202,3 +201,18 @@ assert(cssCode.includes(".danger-zone"), "danger zone needs red-bordered styling
 assert(cssCode.includes(".stop-cmd"), "stop command input needs styling");
 assert(cssCode.includes(".inv-more"), "folded package basics need styling");
 console.log("ui-pr1 PR8 checks passed");
+
+// PR9: visual redesign per DESIGN.md (module order unchanged).
+assert(appCode.includes("statusWord"), "identity module must show a status word, not just a dot");
+assert(appCode.includes("请先暂停探测"), "delete must be gated behind pause, with the reason shown");
+assert(appCode.includes("我已在机器上跑完"), "the stop-probe step must be markable as done");
+assert(appCode.includes("已删除"), "a deleted machine must leave a 5-second banner with a copy button");
+assert(appCode.includes("data-stop-toggle"), "the stop-probe command must fold with its copy button always visible");
+assert(appCode.includes("inv-progress"), "expiry must show a progress bar");
+assert(appCode.includes("route-verdict"), "route must show an 18px verdict line");
+assert(appCode.includes("144"), "purity dial must be 144px (PR9)");
+assert(cssCode.includes(".ic-dot"), "interconnect columns need coloured dots");
+assert(cssCode.includes("width: 144px"), "purity dial CSS must be 144px");
+assert(cssCode.includes("font-size: 36px"), "latency numbers must be 36px");
+assert(!/font-size: 11px/.test(cssCode), "no 11px text may remain in the card CSS (PR9)");
+console.log("ui-pr1 PR9 checks passed");
