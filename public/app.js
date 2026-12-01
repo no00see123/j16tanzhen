@@ -23,6 +23,7 @@ let draft = null;
 let skipCapture = false;
 let openInstalls = new Set();
 let openInstallFor = null;
+let openStops = new Set();
 let openInventory = new Set();
 // One-shot inline feedback for the inventory form, shown in the card
 // where the user clicked 保存套餐 (consumed on the next render, so a
@@ -67,6 +68,8 @@ document.addEventListener("click", (event) => {
     removeMachine(button.dataset.delete, button.dataset.name || "");
   } else if (button.dataset.copyInstall) {
     copyInstall(button);
+  } else if (button.dataset.copyStop) {
+    copyStop(button);
   } else if (button.dataset.rotateToken) {
     rotateToken(button.dataset.rotateToken);
   } else if (button.dataset.pause) {
@@ -159,6 +162,7 @@ async function refresh() {
   if (!skipCapture) {
     captureDraft();
     openInstalls = new Set([...document.querySelectorAll(".install-box[open]")].map((el) => el.dataset.machine));
+    openStops = new Set([...document.querySelectorAll(".stop-box[open]")].map((el) => el.dataset.machine));
   }
   skipCapture = false;
   const result = await api("/api/panel");
@@ -195,6 +199,7 @@ async function logout() {
   stopPolling();
   openInstallFor = null;
   openInstalls = new Set();
+  openStops = new Set();
   draft = null;
   await api("/api/logout", { method: "POST", body: "{}" });
   renderLogin("");
@@ -280,6 +285,24 @@ async function copyInstall(button) {
   }
 }
 
+// PR8: the stop-probe command shown in the card's delete module. It kills
+// the nohup probe process (pid file under ~/.j16tanzhen) and removes the
+// probe directory, so a deleted machine stops reporting for good.
+const STOP_CMD = "pid=$(cat ~/.j16tanzhen/probe.pid 2>/dev/null); [ -n \"$pid\" ] && kill \"$pid\" 2>/dev/null; pkill -f j16probe.py 2>/dev/null; rm -rf ~/.j16tanzhen";
+
+async function copyStop(button) {
+  const input = button.closest(".stop-box")?.querySelector(".stop-cmd");
+  if (!input || !input.value) return;
+  try {
+    await navigator.clipboard.writeText(input.value);
+    button.textContent = "已复制";
+  } catch {
+    input.focus();
+    input.select();
+    button.textContent = "请手动选择命令";
+  }
+}
+
 async function rotateToken(id) {
   if (!window.confirm("重新生成会换掉这台机器正在使用的令牌。旧探针会停止上报，需要再用新命令安装。")) return;
   const result = await api(`/api/admin/machines/${id}/token`, { method: "POST", body: "{}" });
@@ -321,7 +344,7 @@ function stopPolling() {
 function adminBusy() {
   if (draggingId || sortSaving) return true;
   const el = document.activeElement;
-  return Boolean(el && el.closest && el.closest("#add-machine, #targets, .install-box, .inventory-form"));
+  return Boolean(el && el.closest && el.closest("#add-machine, #targets, .install-box, .stop-box, .inventory-form"));
 }
 
 // Reorder helpers: mutate the cached payload, re-render (charts remount),
@@ -451,7 +474,7 @@ function renderPanel(data) {
       <header class="top">
         <div>
           <h1>三网延迟</h1>
-          <p class="sub">最长显示近 3 天</p>
+          <p class="sub">最长显示近 24 小时</p>
         </div>
         <div class="toolbar">
           <button type="button" class="primary" id="add-machine-top">＋ 添加机器</button>
@@ -468,13 +491,13 @@ function renderPanel(data) {
       </div>
       <details class="chart-guide">
         <summary>怎么看图</summary>
-        <p class="hint">三条线在同一张图上。时间刻度在图下，横轴只覆盖已有采样，最长 3 天。纵轴按常见延迟，尖峰标在顶边。点「完整纵轴」看全部高度。滚轮缩放，拖动平移，下方时间条选区间，双击回到全部。阴影是新加坡时间 19:00–23:00。</p>
+        <p class="hint">三条线在同一张图上。时间刻度在图下，横轴只覆盖已有采样，最长 24 小时。纵轴按常见延迟，尖峰标在顶边。点「完整纵轴」看全部高度。滚轮缩放，拖动平移，下方时间条选区间，双击回到全部。阴影是新加坡时间 19:00–23:00。</p>
         <p class="hint">把鼠标移到图上（手机上点一下图），会显示该时刻三网的真实数值；点顶边的尖峰标记，会显示该尖峰的时间、运营商和真实数值。曲线经过 3 点平均轻微平滑，便于看清趋势；鼠标悬停 / 点按显示的是该时刻三网的真实 5 分钟桶数值，尖峰标记显示真实尖峰值。</p>
       </details>
       <p class="hint sort-hint">拖动卡片左边的 ⠿，或点 ↑ ↓ 调整机器顺序，松手自动保存；总览表里也能点 ↑ ↓。</p>
       ${sortStatus ? `<p class="sort-msg${sortStatusError ? " error" : ""}" role="status">${esc(sortStatus)}</p>` : ""}
-      ${body(data)}
       ${adminHtml(data)}
+      ${body(data)}
     </div>`;
   if (view !== "table") {
     for (const machine of data.machines) {
@@ -702,14 +725,10 @@ function fmtFee(value) {
   return String(Math.round(n * 100) / 100);
 }
 
-// Inventory as a visual, in priority order (PR3 clarification):
-// 1. WHAT machine — the full plan name, prominent (it is the identity).
-// 2. WHEN to renew — days-left as a large countdown number, urgency-coloured
-//    (quiet >30d, amber <=30d, red expired), plus the actual date.
-// 3. PRICE — the fee as a big monthly number (annual fee shows its monthly
-//    equivalent + the yearly total as a note), prominent at a glance.
-// CPU, memory and traffic are secondary, small and quiet underneath.
-// Nothing is dropped; the edit form is unchanged.
+// Inventory as a visual (PR8: only the identity + the renewal stay
+// visible — the full plan name and the days-left countdown with the date.
+// Price and CPU/memory/traffic fold behind "套餐基础信息", so the card
+// stays compact. Nothing is dropped; the edit form is unchanged.
 function inventoryHtml(machine) {
   const saved = machine.inventory || {};
   const edited = draft?.inventoryEdits?.[machine.id];
@@ -757,14 +776,17 @@ function inventoryHtml(machine) {
     if (saved.cpu) specs.push(["CPU", saved.cpu]);
     if (saved.memory) specs.push(["内存", saved.memory]);
     if (saved.traffic) specs.push(["流量", saved.traffic]);
+    const specsHtml = specs.length ? `<div class="inv-specs">${specs.map(([label, value]) => `<span class="inv-spec"><span class="inv-spec-label">${esc(label)}</span><span class="inv-spec-value">${esc(value)}</span></span>`).join("")}</div>` : "";
+    const moreHtml = (fee || specsHtml)
+      ? `<details class="inv-more"><summary>套餐基础信息</summary>${fee}${specsHtml}</details>`
+      : "";
     visual = `<div class="inv-visual">
       <div class="inv-id">
         ${saved.plan_name ? `<span class="inv-plan">${esc(saved.plan_name)}</span>` : ""}
       </div>
-      ${fee}
       ${countdown}
     </div>
-    ${specs.length ? `<div class="inv-specs">${specs.map(([label, value]) => `<span class="inv-spec"><span class="inv-spec-label">${esc(label)}</span><span class="inv-spec-value">${esc(value)}</span></span>`).join("")}</div>` : ""}`;
+    ${moreHtml}`;
   } else {
     visual = `<p class="hint">套餐信息还没填。不影响延迟、回程和纯净度。</p>`;
   }
@@ -847,18 +869,23 @@ function currentValuesHtml(machine) {
 function machineCard(machine, index = 0, total = 1) {
   const notes = machineNotes(machine);
   const role = machine.role || "direct";
-  const chart = `
-    <div class="chart-host" data-chart="${esc(machine.id)}"></div>`;
+  const identityLine = identityMeta(machine);
+  // PR8 module 3: the big coloured current values + the chart. Styling
+  // is untouched — these are the two things the user is happy with.
+  const latency = `
+    <section class="latency">
+      ${currentValuesHtml(machine)}
+      <div class="chart-host" data-chart="${esc(machine.id)}"></div>
+    </section>`;
   const purity = showsPurity(role) ? purityHtml(machine) : "";
-  // Route is secondary: it sits below interconnect and purity (PR6),
-  // not right under the chart. Content unchanged — verdict + exception
-  // chips + the collapsed 12-row table, just lower in the card.
   const route = showsRoute(role) ? routeHtml(machine) : "";
   const interconnect = showsInterconnect(role) ? interconnectHtml(machine) : "";
-  // Product basic info is prominent, not footer text: plan name + price +
-  // renewal countdown sit directly under the header, above the chart, so
-  // at a glance you know what machine this is, what it costs and when
-  // to renew. The edit form stays behind 修改套餐, inside this section.
+  // PR8 module 5: interconnect + route are one panel with one heading.
+  // Bars, daypart dots, evening badge, verdict + exception chips and the
+  // collapsed 12-row table are all unchanged inside it.
+  const netRoute = (interconnect || route)
+    ? `<section class="net-route"><h3>国际互联 · 回程</h3>${interconnect}${route}</section>`
+    : "";
   const inventory = inventoryHtml(machine);
   const head = `
       <div class="card-head">
@@ -869,26 +896,40 @@ function machineCard(machine, index = 0, total = 1) {
         </div>
         <div class="card-title">
           <h2>${esc(machine.name)} <span class="role-chip">${esc(roleName(role))}</span></h2>
-          ${currentValuesHtml(machine)}
+          ${identityLine ? `<p class="meta identity-meta">${identityLine}</p>` : ""}
         </div>
         <div class="notes">${notes.map((note) => `<span class="note ${note.kind}">${esc(note.text)}</span>`).join("")}</div>
       </div>`;
-  // Supporting footer: IP + ITDOG (never for a relay), failure rate, last
-  // update, pause/delete, install command. Inventory is NOT here any
-  // more — the saved visual lives under the header (see above).
-  const footerMeta = showsIp(role)
-    ? `${machineMeta(machine)} · ${itdogHtml(machine)} · 失败率 ${esc(failRate(machine))} · 最后更新 ${esc(localTime(machine.last_seen_at))}`
-    : `失败率 ${esc(failRate(machine))} · 最后更新 ${esc(localTime(machine.last_seen_at))}`;
+  // PR8 module 6: the supporting footer becomes an explicit danger zone.
+  // The delete flow is written out in three steps, the stop-probe command
+  // lives in the card (folded, with a copy button), and the install
+  // command stays folded below it. IP/ITDOG moved up to the identity
+  // module; failure rate + last update stay as one quiet line here.
+  const footerMeta = `失败率 ${esc(failRate(machine))} · 最后更新 ${esc(localTime(machine.last_seen_at))}`;
+  const stopOpen = openStops.has(machine.id);
   const footer = `
-      <footer class="card-footer">
-        <p class="meta footer-meta">${footerMeta}</p>
+      <footer class="danger-zone">
+        <h3>删除这台机器</h3>
+        <ol class="danger-steps">
+          <li>先点「暂停探测」，让探针停止上报。</li>
+          <li>再点「删除」——面板里这台机器的测量记录、回程、互联和上报令牌会一起删掉，不可恢复。</li>
+          <li>最后去机器上跑下面的停探针命令。</li>
+        </ol>
         <p class="row-actions"><button type="button" data-pause="${esc(machine.id)}" data-paused="${machine.probe_paused ? "1" : "0"}">${machine.probe_paused ? "继续探测" : "暂停探测"}</button> <button type="button" data-delete="${esc(machine.id)}" data-name="${esc(machine.name)}">删除</button></p>
+        <details class="stop-box" data-machine="${esc(machine.id)}" ${stopOpen ? "open" : ""}>
+          <summary>停探针命令（删机器后在 VPS 上跑）</summary>
+          <input class="stop-cmd" readonly value="${esc(STOP_CMD)}" />
+          <div class="actions"><button type="button" data-copy-stop="${esc(machine.id)}">复制</button></div>
+        </details>
         ${installHtml(machine)}
+        <p class="meta footer-meta">${footerMeta}</p>
       </footer>`;
-  // Card order (PR6): header -> purity (top, compact dial + verdict +
-  // IPpure link) -> inventory -> chart -> interconnect -> route -> footer.
-  // Purity is one of the first things you see; route is secondary.
-  return `<article class="card" data-machine-id="${esc(machine.id)}">${head}${purity}${inventory}${chart}${interconnect}${route}${footer}</article>`;
+  // Card order (PR8, user-confirmed): identity (vendor/role/status + IP)
+  // -> machine + package (name + expiry visible, the rest folded)
+  // -> latency numbers + chart -> purity (its own module)
+  // -> interconnect + route (one panel) -> delete/pause danger zone.
+  // Latency numbers and chart styling are untouched.
+  return `<article class="card" data-machine-id="${esc(machine.id)}">${head}${inventory}${latency}${purity}${netRoute}${footer}</article>`;
 }
 
 function showsIp(role) {
@@ -916,7 +957,7 @@ const DAYPART_LABELS = { morning: "早间", afternoon: "午间", evening: "晚�
 function interconnectHtml(machine) {
   const info = machine.interconnect;
   if (!info || info.pending) {
-    return `<section class="interconnect"><h3>国际互联</h3><p class="hint">等待第一次国际互联探测。</p><p class="hint ic-method">VPS → Vultr 测速点 TCP 443，每时段 12 次取平均；不是测网站/测速。</p></section>`;
+    return `<div class="interconnect"><h4>国际互联</h4><p class="hint">等待第一次国际互联探测。</p><p class="hint ic-method">VPS → Vultr 测速点 TCP 443，每时段 12 次取平均；不是测网站/测速。</p></div>`;
   }
   const regions = (info.regions || []).slice().sort((a, b) => {
     if (typeof a.avg_ms !== "number") return 1;
@@ -933,11 +974,11 @@ function interconnectHtml(machine) {
   const measured = new Set(info.dayparts || []);
   const dots = Object.entries(DAYPART_LABELS).map(([id, label]) => `<span class="daypart-dot${measured.has(id) ? " measured" : ""}"><span class="dot"></span>${esc(label)}</span>`).join("");
   const hint = info.hint ? `<span class="ic-hint-badge">⚠ ${esc(String(info.hint).replace(/。$/, ""))}</span>` : "";
-  return `<section class="interconnect"><h3>国际互联</h3>
+  return `<div class="interconnect"><h4>国际互联</h4>
     <div class="ic-bars">${bars}</div>
     <div class="ic-foot"><span class="daypart-dots">${dots}</span>${hint}</div>
     <p class="hint ic-method">VPS → Vultr 测速点 TCP 443，每时段 12 次取平均；不是测网站/测速。</p>
-  </section>`;
+  </div>`;
 }
 
 function backtraceSummary(rows) {
@@ -962,19 +1003,19 @@ function routeHtml(machine) {
       <tr${/超时|失败|无结果/.test(row.result || "") ? ' class="exception-row"' : ""}><td>${esc(row.city)}</td><td>${esc(ispName(row.isp))}</td><td>${esc(row.ip)}</td><td>${esc(row.result)}</td></tr>`).join("");
     const exceptions = backtraceExceptions(report.rows);
     const exceptionChips = exceptions.map((row) => `<span class="chip exception-chip">⚠ ${esc(row.city)}${esc(ispName(row.isp))} ${esc(row.result)}</span>`).join("");
-    return `<section class="route"><h3>回程</h3>
+    return `<div class="route"><h4>回程</h4>
       <p class="backtrace-summary"><span class="chip verdict-chip">${esc(backtraceSummary(report.rows))}</span> · ${esc(localTime(report.sampled_at))}${exceptionChips ? ` ${exceptionChips}` : ""}</p>
       <details class="backtrace-details"><summary>全部 ${report.rows.length} 行回程</summary>
       <table class="backtrace-table"><thead><tr><th>地区</th><th>运营商</th><th>目标</th><th>回程</th></tr></thead><tbody>${rows}</tbody></table>
-      </details></section>`;
+      </details></div>`;
   }
   const routes = ISPS.map((isp) => ({ isp, sample: machine.routes?.[isp.key] })).filter((item) => item.sample);
   if (!routes.length) {
-    return `<section class="route"><h3>回程</h3><p class="hint">${esc(routeStatusText(machine.route_status))}</p></section>`;
+    return `<div class="route"><h4>回程</h4><p class="hint">${esc(routeStatusText(machine.route_status))}</p></div>`;
   }
-  return `<section class="route"><h3>回程</h3>${routes.map(({ isp, sample }) => `
+  return `<div class="route"><h4>回程</h4>${routes.map(({ isp, sample }) => `
     <p><strong>${isp.name}</strong> ${esc(lineQuality(sample.line_label))} · ${esc(localTime(sample.sampled_at))}</p>
-    <details><summary>实测跳点</summary><ol>${(sample.hops || []).map((hop) => `<li>${esc(hopText(hop))}</li>`).join("")}</ol></details>`).join("")}</section>`;
+    <details><summary>实测跳点</summary><ol>${(sample.hops || []).map((hop) => `<li>${esc(hopText(hop))}</li>`).join("")}</ol></details>`).join("")}</div>`;
 }
 
 function orderedBacktrace(rows) {
@@ -1052,6 +1093,15 @@ function machineMeta(machine) {
   return `公网 ${esc(ip)}`;
 }
 
+// PR8: the identity line under the vendor name — the machine's own public
+// IP:port plus the ITDOG link (never for a relay, same rule as before).
+// The shared TCP targets live in the page legend and in the
+// "机器和探测目标" admin section at the top of the page.
+function identityMeta(machine) {
+  if (!showsIp(machine.role || "direct")) return "";
+  return `${machineMeta(machine)} · ${itdogHtml(machine)}`;
+}
+
 function itdogHtml(machine) {
   if (!machine.public_ipv4) return `<span class="meta">无 ITDOG 链接</span>`;
   const port = machine.check_port ?? 443;
@@ -1075,7 +1125,7 @@ function purityHtml(machine) {
   const lines = purityLines(machine);
   const score = purity.fraud_score;
   if (score == null) {
-    return `<div class="purity purity-top"><span class="section-label">纯净度</span><div class="chips">${lines.map((line) => `<span class="chip">${esc(line)}</span>`).join("")}</div><a class="purity-link" href="https://my.ippure.com/" target="_blank" rel="noopener noreferrer">去 IPpure 查看 ↗</a></div>`;
+    return `<section class="purity purity-top"><h3>纯净度</h3><div class="chips">${lines.map((line) => `<span class="chip">${esc(line)}</span>`).join("")}</div><a class="purity-link" href="https://my.ippure.com/" target="_blank" rel="noopener noreferrer">去 IPpure 查看 ↗</a></section>`;
   }
   const ip = detail.ip || purity.ip || "";
   const residential = flag(detail.isResidential ?? purity.is_residential);
@@ -1094,7 +1144,7 @@ function purityHtml(machine) {
   const frac = Math.max(0, Math.min(100, Number(score))) / 100;
   const circ = 2 * Math.PI * 26;
   const dash = (frac * circ).toFixed(1);
-  return `<div class="purity purity-top"><span class="section-label">纯净度</span>
+  return `<section class="purity purity-top"><h3>纯净度</h3>
     <div class="purity-dial" style="--band:${color}" role="img" aria-label="纯净度分数 ${esc(formatScore(score))}，${esc(band)}">
       <svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true">
         <circle cx="32" cy="32" r="26" fill="none" stroke="var(--line)" stroke-width="6" />
@@ -1106,7 +1156,7 @@ function purityHtml(machine) {
     <div class="purity-verdict"><span class="purity-band">${esc(band)}</span><span class="purity-note">越低越干净</span></div>
     <a class="purity-link" href="https://my.ippure.com/" target="_blank" rel="noopener noreferrer">去 IPpure 查看 ↗</a>
     <div class="purity-facts">${facts.filter(Boolean).map((fact) => `<span class="chip">${esc(fact)}</span>`).join("")}</div>
-  </div>`;
+  </section>`;
 }
 
 function purityText(machine) {

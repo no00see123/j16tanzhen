@@ -155,14 +155,14 @@ h1 { font-size: var(--text-h1); line-height: 1.2; margin: 0; }
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
-  padding: 1rem;
+  padding: 0.85rem;
   box-shadow: var(--shadow-card);
 }
 
-.stack { display: flex; flex-direction: column; gap: 1rem; }
+.stack { display: flex; flex-direction: column; gap: 0.75rem; }
 
 /* --- PRIMARY: card header + current values (biggest numbers on the card) --- */
-.card h2 { font-size: 17px; font-weight: 600; margin: 0; }
+.card h2 { font-size: 19px; font-weight: 700; margin: 0; }
 .role-chip {
   font-size: 11px;
   font-weight: 500;
@@ -186,7 +186,7 @@ h1 { font-size: var(--text-h1); line-height: 1.2; margin: 0; }
 
 /* Current values: 12px muted label over a 28-32px bold tabular mono number
    in the saturated ISP colour. The biggest numbers on the card. */
-.current-values { display: flex; flex-wrap: wrap; gap: 0.35rem 1.5rem; margin: 2px 0 12px; }
+.current-values { display: flex; flex-wrap: wrap; gap: 0.35rem 1.5rem; margin: 0 0 6px; }
 .current-value { display: flex; flex-direction: column; gap: 0; min-width: 84px; }
 .cv-label { font-size: 12px; font-weight: 500; color: var(--muted); font-family: var(--font-mono); }
 .cv-label::before {
@@ -227,7 +227,7 @@ h1 { font-size: var(--text-h1); line-height: 1.2; margin: 0; }
 .note.expired { background: var(--bad-bg); border-color: transparent; }
 
 /* --- PRIMARY: chart (tallest block on the card) --- */
-.chart-host { margin-top: 0.75rem; position: relative; }
+.chart-host { margin-top: 0.5rem; position: relative; }
 .chart-guide { margin: 0 0 0.75rem; }
 .chart-guide summary { cursor: pointer; width: fit-content; color: var(--muted); font-size: 13px; }
 .chart-tools { display: flex; justify-content: flex-end; }
@@ -265,12 +265,17 @@ button.scale-toggle[aria-pressed="true"] { background: var(--accent-bg); color: 
 .chart-tooltip .tooltip-title { color: var(--muted); font-size: 0.82rem; }
 
 /* --- SECONDARY / TERTIARY sections: one muted line each --- */
-.card > section, .card > .purity, .card > footer {
+.card > section, .card > .purity {
   border-top: 1px solid var(--line-faint);
   padding-top: 10px;
   margin-top: 12px;
 }
-.route h3, .interconnect h3 { margin: 0 0 2px; font-size: 13px; font-weight: 600; color: var(--muted); }
+/* Identity line under the vendor name: public IP:port + ITDOG link. */
+.identity-meta { margin: 2px 0 0; }
+.identity-meta a { color: var(--muted); }
+.net-route > h3, .purity-top h3 { margin: 0 0 2px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.net-route h4 { margin: 4px 0 2px; font-size: 12px; font-weight: 600; color: var(--faint); }
+.net-route .interconnect h4 { margin-top: 2px; }
 .interconnect { margin-top: 2px; }
 .section-label { font-size: 13px; font-weight: 600; color: var(--muted); }
 .route, .interconnect { font-size: 14px; color: var(--text-2); }
@@ -302,6 +307,10 @@ button.scale-toggle[aria-pressed="true"] { background: var(--accent-bg); color: 
 .ic-row.failed .ic-val { color: var(--bad); }
 .ic-foot { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; align-items: center; margin-top: 4px; }
 .ic-method { font-size: 12px; color: var(--faint); margin: 2px 0 0; }
+/* Interconnect + route as one panel (PR8): a raised panel with one
+   heading, instead of two loose sections with big gaps between them. */
+.card > section.net-route { border-top: none; padding-top: 0; margin-top: 12px; background: var(--card-raised); border: 1px solid var(--line); border-radius: var(--radius-lg); padding: 0.6rem 0.75rem; }
+.card > section.net-route > h3 { margin-bottom: 6px; }
 .daypart-dots { display: flex; flex-wrap: wrap; gap: 0.35rem 0.9rem; }
 .daypart-dot { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 12px; color: var(--faint); }
 .daypart-dot .dot { width: 8px; height: 8px; border-radius: 50%; border: 1px solid var(--muted); background: transparent; }
@@ -342,9 +351,27 @@ button.scale-toggle[aria-pressed="true"] { background: var(--accent-bg); color: 
 .exception-chip { color: var(--warn); background: var(--warn-bg); border-color: transparent; font-weight: 600; }
 .chip.exception-chip { color: var(--warn); background: var(--warn-bg); }
 
-/* --- SUPPORTING footer: smallest, greyest --- */
-.card-footer { font-size: 12px; color: var(--faint); }
-.card-footer .meta, .footer-meta { color: var(--faint); font-size: 12px; margin: 0.15rem 0; }
+/* --- Delete/pause danger zone (PR8): the old quiet footer becomes an
+   explicit red-bordered module at the bottom of the card, so an ordinary
+   user can see how to delete a machine. The delete button is solid red;
+   the failure-rate / last-update line stays one quiet line at the bottom. */
+.danger-zone { margin-top: 12px; border: 1px solid rgba(229, 83, 75, 0.45); border-radius: var(--radius-lg); padding: 0.75rem 0.85rem; background: rgba(229, 83, 75, 0.06); }
+.danger-zone h3 { margin: 0 0 4px; font-size: 14px; font-weight: 700; color: var(--bad); }
+.danger-steps { margin: 0.25rem 0 0.5rem; padding-left: 1.25rem; font-size: 13px; color: var(--text-2); }
+.danger-steps li { margin: 0.15rem 0; }
+.danger-zone .row-actions { margin: 0.5rem 0 0; }
+.danger-zone .row-actions button[data-delete] { background: var(--bad); color: #fff; border-color: transparent; font-weight: 650; }
+.stop-box { margin: 0.6rem 0 0; }
+.stop-box summary { cursor: pointer; width: fit-content; color: var(--muted); font-size: 12px; }
+.stop-cmd {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  background: var(--input);
+  color: var(--muted);
+  border: 1px solid var(--line-strong);
+  margin-top: 0.4rem;
+}
+.footer-meta { color: var(--faint); font-size: 12px; margin: 0.5rem 0 0; }
 .card-footer a { color: var(--muted); }
 .install-box { margin: 0.5rem 0 0; }
 .install-box summary { cursor: pointer; width: fit-content; color: var(--muted); font-size: 12px; }
@@ -387,6 +414,12 @@ button.scale-toggle[aria-pressed="true"] { background: var(--accent-bg); color: 
 .inv-spec-label { color: var(--faint); }
 .inv-spec-value { color: var(--muted); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .inventory-edit summary { cursor: pointer; width: fit-content; color: var(--muted); font-size: 12px; }
+/* Folded package basics (PR8): price + CPU/memory/traffic hide behind
+   "套餐基础信息" — only the plan name and the renewal countdown stay
+   visible in the module. */
+.inv-more { margin-top: 6px; }
+.inv-more summary { cursor: pointer; width: fit-content; color: var(--muted); font-size: 12px; }
+.inv-more .inv-price { margin-top: 6px; }
 .row-actions { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; margin: 0.5rem 0 0; }
 .row-actions button { min-height: 32px; font-size: 12px; color: var(--muted); background: transparent; border-color: var(--line); }
 .row-actions button[data-delete] { color: var(--bad); border-color: rgba(229, 83, 75, 0.4); background: transparent; }
@@ -467,11 +500,12 @@ a:hover { text-decoration: underline; color: var(--accent-strong); }
 .sort-msg { margin: 0.25rem 0 0; font-size: 13px; color: var(--ok); }
 .sort-msg.error { color: var(--bad); }
 
-/* --- Purity at the very top of the card (PR6): compact strip, not a
-   big block — 48px dial (was 64px), verdict beside it, facts as small
-   chips, and a quiet muted IPpure jump link. It must not push the
-   chart down. --- */
-.purity-top { gap: 0.5rem 0.75rem; margin: 0.25rem 0 0; border-top: none; padding-top: 0; }
+/* --- Purity as its own module (PR8): it sits below the latency module,
+   no longer a strip squeezed under the header or mixed with price/IP.
+   Still compact — 48px dial (was 64px), verdict beside it, facts as
+   small chips, and a quiet muted IPpure jump link. --- */
+.purity-top { gap: 0.5rem 0.75rem; }
+.purity-top h3 { flex-basis: 100%; }
 .purity-top .purity-dial { width: 48px; height: 48px; }
 .purity-top .purity-dial svg { width: 48px; height: 48px; }
 .purity-top .purity-score { top: 15px; font-size: 15px; }
