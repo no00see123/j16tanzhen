@@ -24,6 +24,10 @@ let skipCapture = false;
 let openInstalls = new Set();
 let openInstallFor = null;
 let openStops = new Set();
+let openInvMore = new Set();
+let stopDone = new Set();
+let deletedBanner = null;
+let deletedBannerTimer = 0;
 let openInventory = new Set();
 // One-shot inline feedback for the inventory form, shown in the card
 // where the user clicked 保存套餐 (consumed on the next render, so a
@@ -42,7 +46,14 @@ let sortSaving = false;
 
 document.addEventListener("click", (event) => {
   const button = event.target.closest("button");
-  if (!button) return;
+  if (!button) {
+    // PR9: the whole purity module jumps to IPpure (its own link does the
+    // same thing on its own, so it is excluded from the block click).
+    if (event.target.closest(".purity-top") && !event.target.closest("a, summary, input")) {
+      window.open("https://my.ippure.com/", "_blank", "noopener");
+    }
+    return;
+  }
   if (button.dataset.view) {
     view = button.dataset.view;
     sessionStorage.setItem("j16-view", view);
@@ -70,6 +81,16 @@ document.addEventListener("click", (event) => {
     copyInstall(button);
   } else if (button.dataset.copyStop) {
     copyStop(button);
+  } else if (button.dataset.stopToggle) {
+    const id = button.dataset.stopToggle;
+    if (openStops.has(id)) openStops.delete(id);
+    else openStops.add(id);
+    skipCapture = true;
+    refresh();
+  } else if (button.dataset.stopDone) {
+    stopDone.add(button.dataset.stopDone);
+    skipCapture = true;
+    refresh();
   } else if (button.dataset.rotateToken) {
     rotateToken(button.dataset.rotateToken);
   } else if (button.dataset.pause) {
@@ -162,7 +183,7 @@ async function refresh() {
   if (!skipCapture) {
     captureDraft();
     openInstalls = new Set([...document.querySelectorAll(".install-box[open]")].map((el) => el.dataset.machine));
-    openStops = new Set([...document.querySelectorAll(".stop-box[open]")].map((el) => el.dataset.machine));
+    openInvMore = new Set([...document.querySelectorAll(".inv-more[open]")].map((el) => el.dataset.machine));
   }
   skipCapture = false;
   const result = await api("/api/panel");
@@ -200,6 +221,9 @@ async function logout() {
   openInstallFor = null;
   openInstalls = new Set();
   openStops = new Set();
+  stopDone = new Set();
+  deletedBanner = null;
+  if (deletedBannerTimer) { clearTimeout(deletedBannerTimer); deletedBannerTimer = 0; }
   draft = null;
   await api("/api/logout", { method: "POST", body: "{}" });
   renderLogin("");
@@ -262,14 +286,24 @@ async function saveTargets(form) {
   refresh();
 }
 
+// PR9: the confirm dialog states what is deleted, that it cannot be
+// undone, and that the probe does not stop by itself. On success the card
+// disappears and a 5-second banner offers the stop-probe command.
 async function removeMachine(id, name) {
-  if (!window.confirm(`删除机器「${name}」？测量记录和上报令牌会一起删除。`)) return;
+  if (!window.confirm(`删除「${name}」？\n将从面板删除这台机器及其全部历史延迟记录。\n此操作不可恢复。\n探针不会自动停止，删除后请按第 ③ 步跑停探针命令。`)) return;
   const result = await api(`/api/admin/machines/${id}`, { method: "DELETE", body: "{}" });
   if (!result.response.ok) {
     formError = errorText(result.data.error);
+  } else {
+    deletedBanner = name;
   }
   skipCapture = true;
   refresh();
+}
+
+function deletedBannerHtml() {
+  if (!deletedBanner) return "";
+  return `<p class="deleted-banner" role="status">已删除「${esc(deletedBanner)}」 · 探针还没停，请在机器上跑停探针命令 <button type="button" data-copy-stop="banner">复制停探针命令</button></p>`;
 }
 
 async function copyInstall(button) {
@@ -277,7 +311,8 @@ async function copyInstall(button) {
   if (!input || !input.value) return;
   try {
     await navigator.clipboard.writeText(input.value);
-    button.textContent = "已复制";
+    button.textContent = "已复制 ✓";
+    setTimeout(() => { if (button.isConnected) button.textContent = "复制"; }, 2000);
   } catch {
     input.focus();
     input.select();
@@ -290,15 +325,19 @@ async function copyInstall(button) {
 // probe directory, so a deleted machine stops reporting for good.
 const STOP_CMD = "pid=$(cat ~/.j16tanzhen/probe.pid 2>/dev/null); [ -n \"$pid\" ] && kill \"$pid\" 2>/dev/null; pkill -f j16probe.py 2>/dev/null; rm -rf ~/.j16tanzhen";
 
+// PR9: the copy button is also visible while the stop box is folded, and
+// on the deleted banner (which has no input — it copies STOP_CMD itself).
 async function copyStop(button) {
-  const input = button.closest(".stop-box")?.querySelector(".stop-cmd");
-  if (!input || !input.value) return;
+  const input = button.closest(".stop-box, .deleted-banner")?.querySelector(".stop-cmd");
+  const text = input?.value || STOP_CMD;
   try {
-    await navigator.clipboard.writeText(input.value);
-    button.textContent = "已复制";
+    await navigator.clipboard.writeText(text);
+    button.textContent = "已复制 ✓";
+    setTimeout(() => {
+      if (button.isConnected) button.textContent = button.dataset.copyStop === "banner" ? "复制停探针命令" : "复制";
+    }, 2000);
   } catch {
-    input.focus();
-    input.select();
+    if (input) { input.focus(); input.select(); }
     button.textContent = "请手动选择命令";
   }
 }
@@ -496,9 +535,17 @@ function renderPanel(data) {
       </details>
       <p class="hint sort-hint">拖动卡片左边的 ⠿，或点 ↑ ↓ 调整机器顺序，松手自动保存；总览表里也能点 ↑ ↓。</p>
       ${sortStatus ? `<p class="sort-msg${sortStatusError ? " error" : ""}" role="status">${esc(sortStatus)}</p>` : ""}
+      ${deletedBannerHtml()}
       ${adminHtml(data)}
       ${body(data)}
     </div>`;
+  if (deletedBanner && !deletedBannerTimer) {
+    deletedBannerTimer = setTimeout(() => {
+      deletedBanner = null;
+      deletedBannerTimer = 0;
+      refresh();
+    }, 5000);
+  }
   if (view !== "table") {
     for (const machine of data.machines) {
       const host = document.querySelector(`[data-chart="${CSS.escape(machine.id)}"]`);
@@ -609,7 +656,7 @@ function body(data) {
     return `<section class="empty"><h2>还没有机器</h2><p>点右上角「添加机器」，填名称、公网 IPv4 和角色。没有采样时曲线留空，不会画成 0 ms。</p></section>`;
   }
   if (view === "table") return overviewTable(data);
-  return `<div class="stack">${data.machines.map((machine, index) => machineCard(machine, index, data.machines.length)).join("")}</div>`;
+  return `<div class="stack">${data.machines.map((machine, index) => machineCard(machine, index, data.machines.length, data.targets)).join("")}</div>`;
 }
 
 function blankMachineDraft() {
@@ -760,33 +807,55 @@ function inventoryHtml(machine) {
       const cls = mark === "expired" ? "expired" : mark === "soon" ? "soon" : "ok";
       const num = mark === "expired" ? String(-days) : String(days);
       const unit = mark === "expired" ? "天前过期" : days === 0 ? "今天到期" : "天后到期";
-      countdown = `<div class="inv-countdown ${cls}"><span class="inv-days">${esc(num)}</span><span class="inv-days-unit">${unit}</span><span class="inv-exp-date">到期 ${esc(saved.expires_on)}</span></div>`;
+      countdown = `<div class="inv-countdown ${cls}"><span class="inv-days">${esc(num)}</span><span class="inv-days-unit">${unit}</span></div>`;
     }
-    // Price is top tier too (PR3 clarification #2): a big monthly number,
-    // with the annual total kept as the small note when the fee is yearly.
+    const expDate = saved.expires_on ? `<span class="inv-exp-date">到期 ${esc(saved.expires_on)}</span>` : "";
+    // Price is row 2, 15px, next to the plan name — not a second big number.
     let fee = "";
     if (saved.fee_amount != null && saved.fee_period) {
       if (saved.fee_period === "year" && saved.monthly_equivalent != null) {
-        fee = `<div class="inv-price"><span class="inv-price-num">${esc(fmtFee(saved.monthly_equivalent))}</span><span class="inv-price-unit">/月</span><span class="inv-price-note">年付 ${esc(fmtFee(saved.fee_amount))}</span></div>`;
+        fee = `<span class="inv-price"><span class="inv-price-num">${esc(fmtFee(saved.monthly_equivalent))}</span><span class="inv-price-unit">/月</span><span class="inv-price-note">年付 ${esc(fmtFee(saved.fee_amount))}</span></span>`;
       } else {
-        fee = `<div class="inv-price"><span class="inv-price-num">${esc(fmtFee(saved.fee_amount))}</span><span class="inv-price-unit">/月</span><span class="inv-price-note">每月付</span></div>`;
+        fee = `<span class="inv-price"><span class="inv-price-num">${esc(fmtFee(saved.fee_amount))}</span><span class="inv-price-unit">/月</span><span class="inv-price-note">每月付</span></span>`;
       }
     }
     const specs = [];
     if (saved.cpu) specs.push(["CPU", saved.cpu]);
     if (saved.memory) specs.push(["内存", saved.memory]);
     if (saved.traffic) specs.push(["流量", saved.traffic]);
-    const specsHtml = specs.length ? `<div class="inv-specs">${specs.map(([label, value]) => `<span class="inv-spec"><span class="inv-spec-label">${esc(label)}</span><span class="inv-spec-value">${esc(value)}</span></span>`).join("")}</div>` : "";
-    const moreHtml = (fee || specsHtml)
-      ? `<details class="inv-more"><summary>套餐基础信息</summary>${fee}${specsHtml}</details>`
-      : "";
-    visual = `<div class="inv-visual">
-      <div class="inv-id">
+    const specsHtml = specs.length ? `<div class="inv-specs-row">${specs.map(([label, value]) => `<span class="inv-spec"><span class="inv-spec-label">${esc(label)}</span><span class="inv-spec-value">${esc(value)}</span></span>`).join("")}</div>` : "";
+    // Expiry progress over a 365-day year: a full-width 4px bar, so the
+    // countdown is visible as a shape as well as a number.
+    const progress = days == null ? "" : (() => {
+      const pct = Math.max(0, Math.min(100, Math.round((days / 365) * 100)));
+      const cls = mark === "expired" ? "expired" : mark === "soon" ? "soon" : "ok";
+      return `<div class="inv-progress ${cls}"><span style="width:${pct}%"></span></div>`;
+    })();
+    const caret = specsHtml ? `<span class="inv-caret">套餐详情 ▾</span>` : "";
+    const inner = `<div class="inv-visual">
+      <div class="inv-left">
         ${saved.plan_name ? `<span class="inv-plan">${esc(saved.plan_name)}</span>` : ""}
+        <span class="inv-price-row">${fee || `<span class="inv-price-note">费用未填</span>`}</span>
       </div>
-      ${countdown}
+      <div class="inv-right">
+        ${countdown}
+        <span class="inv-date-row">${expDate}${caret}</span>
+      </div>
     </div>
-    ${moreHtml}`;
+    ${progress}`;
+    // The whole visual is the <summary>: row 2's right end carries the
+    // "套餐详情 ▾" trigger and the whole row is clickable (DESIGN.md §2.2).
+    // Only CPU/memory/traffic fold away; plan name, price and the renewal
+    // countdown stay visible.
+    if (specsHtml) {
+      const moreOpen = openInvMore.has(machine.id);
+      visual = `<details class="inv-more" data-machine="${esc(machine.id)}" ${moreOpen ? "open" : ""}>
+        <summary class="inv-summary">${inner}</summary>
+        ${specsHtml}
+      </details>`;
+    } else {
+      visual = inner;
+    }
   } else {
     visual = `<p class="hint">套餐信息还没填。不影响延迟、回程和纯净度。</p>`;
   }
@@ -858,16 +927,50 @@ function latestMs(machine, key) {
   return `${Math.round(last.avg_ms)} ms`;
 }
 
+function latestPoint(machine, key) {
+  const series = machine.series[key] || [];
+  return series.length ? series[series.length - 1] : null;
+}
+
+// PR9: latency numbers are 36px/800 in the ISP colour, with a 13px peak
+// sub-line. latestMs stays (tests + overview use it); the card uses the
+// raw last bucket so the peak is the true bucket max, never an average.
 function currentValuesHtml(machine) {
   const parts = ISPS.map((isp) => {
-    const value = latestMs(machine, isp.key);
-    return `<span class="current-value" style="--swatch:${isp.color}"><span class="cv-label">${isp.name}</span><span class="cv-num">${value == null ? "无采样" : esc(value)}</span></span>`;
+    const last = latestPoint(machine, isp.key);
+    if (!last || last.avg_ms == null) {
+      return `<span class="current-value" style="--swatch:${isp.color}"><span class="cv-label">${isp.name}</span><span class="cv-num cv-num-text">无采样</span><span class="cv-sub">—</span></span>`;
+    }
+    if (last.total > 0 && last.fail === last.total) {
+      return `<span class="current-value" style="--swatch:${isp.color}"><span class="cv-label">${isp.name}</span><span class="cv-num cv-num-text">失败</span><span class="cv-sub">目标 TCP 连接失败</span></span>`;
+    }
+    const avg = Math.round(last.avg_ms);
+    const max = last.max_ms == null ? avg : Math.round(last.max_ms);
+    return `<span class="current-value" style="--swatch:${isp.color}"><span class="cv-label">${isp.name}</span><span class="cv-num-row"><span class="cv-num">${avg}</span><span class="cv-unit"> ms</span></span><span class="cv-sub">峰值 ${max} ms</span></span>`;
   }).join("");
   return `<p class="current-values">${parts}</p>`;
 }
 
-function machineCard(machine, index = 0, total = 1) {
-  const notes = machineNotes(machine);
+// PR9: one status word (with a 12px dot), never a dot alone.
+function statusWord(machine) {
+  if (machine.probe_paused) return { text: "已暂停", kind: "silent" };
+  if (machine.offline) return { text: "离线", kind: "bad" };
+  const latestFailed = ISPS.some((isp) => {
+    const series = machine.series[isp.key] || [];
+    const last = series[series.length - 1];
+    return last && last.total > 0 && last.fail === last.total;
+  });
+  if (latestFailed) return { text: "上报失败", kind: "bad" };
+  return { text: "上报正常", kind: "ok" };
+}
+
+function routeVerdict(machine) {
+  const rows = machine.backtrace?.rows || [];
+  if (rows.length) return backtraceSummary(rows);
+  return lineSummary(machine);
+}
+
+function machineCard(machine, index = 0, total = 1, targets = []) {
   const role = machine.role || "direct";
   const identityLine = identityMeta(machine);
   // PR8 module 3: the big coloured current values + the chart. Styling
@@ -887,18 +990,28 @@ function machineCard(machine, index = 0, total = 1) {
     ? `<section class="net-route"><h3>国际互联 · 回程</h3>${interconnect}${route}</section>`
     : "";
   const inventory = inventoryHtml(machine);
+  // PR9 module 1, three zones: vendor + role + targets | IP:port + ITDOG
+  // (a relay shows the route verdict here instead of an IP) | status word.
+  const status = statusWord(machine);
+  const targetLine = (targets || []).length
+    ? (targets || []).map((target) => `${ispName(target.isp)} ${target.host}:${target.port ?? 80}`).join(" · ")
+    : "还没有共用探测目标";
+  const midLine = showsIp(role) ? identityLine : `回程：${esc(routeVerdict(machine))}`;
   const head = `
       <div class="card-head">
-        <div class="card-sort">
-          <span class="drag-handle" draggable="true" data-drag="${esc(machine.id)}" title="拖动排序" aria-label="拖动排序" role="button" tabindex="0">⠿</span>
-          <button type="button" class="move-btn" data-move-up="${esc(machine.id)}" aria-label="上移" ${index === 0 ? "disabled" : ""}>↑</button>
-          <button type="button" class="move-btn" data-move-down="${esc(machine.id)}" aria-label="下移" ${index === total - 1 ? "disabled" : ""}>↓</button>
+        <div class="head-left">
+          <div class="card-sort">
+            <span class="drag-handle" draggable="true" data-drag="${esc(machine.id)}" title="拖动排序" aria-label="拖动排序" role="button" tabindex="0">⠿</span>
+            <button type="button" class="move-btn" data-move-up="${esc(machine.id)}" aria-label="上移" ${index === 0 ? "disabled" : ""}>↑</button>
+            <button type="button" class="move-btn" data-move-down="${esc(machine.id)}" aria-label="下移" ${index === total - 1 ? "disabled" : ""}>↓</button>
+          </div>
+          <div class="card-title">
+            <h2>${esc(machine.name)}</h2>
+            <p class="head-sub"><span class="role-chip">${esc(roleName(role))}</span><span class="target-line" title="${esc(targetLine)}">探测目标 ${esc(targetLine)}</span></p>
+          </div>
         </div>
-        <div class="card-title">
-          <h2>${esc(machine.name)} <span class="role-chip">${esc(roleName(role))}</span></h2>
-          ${identityLine ? `<p class="meta identity-meta">${identityLine}</p>` : ""}
-        </div>
-        <div class="notes">${notes.map((note) => `<span class="note ${note.kind}">${esc(note.text)}</span>`).join("")}</div>
+        <div class="head-mid">${midLine ? `<p class="identity-meta">${midLine}</p>` : ""}</div>
+        <div class="head-status"><span class="status-dot ${status.kind}"></span><span class="status-text">${esc(status.text)}</span></div>
       </div>`;
   // PR8 module 6: the supporting footer becomes an explicit danger zone.
   // The delete flow is written out in three steps, the stop-probe command
@@ -906,27 +1019,42 @@ function machineCard(machine, index = 0, total = 1) {
   // command stays folded below it. IP/ITDOG moved up to the identity
   // module; failure rate + last update stay as one quiet line here.
   const footerMeta = `失败率 ${esc(failRate(machine))} · 最后更新 ${esc(localTime(machine.last_seen_at))}`;
+  const paused = Boolean(machine.probe_paused);
   const stopOpen = openStops.has(machine.id);
+  const stopDoneHere = stopDone.has(machine.id);
+  // PR9 module 6: three numbered steps, one button per step (never two
+  // buttons side by side, so a tap cannot hit the wrong one). Delete is
+  // grey and disabled until the probe is paused; pausing re-enables it
+  // and resuming re-disables it. The stop-probe command folds, but its
+  // copy button stays visible while folded.
   const footer = `
-      <footer class="danger-zone">
-        <h3>删除这台机器</h3>
-        <ol class="danger-steps">
-          <li>先点「暂停探测」，让探针停止上报。</li>
-          <li>再点「删除」——面板里这台机器的测量记录、回程、互联和上报令牌会一起删掉，不可恢复。</li>
-          <li>最后去机器上跑下面的停探针命令。</li>
-        </ol>
-        <p class="row-actions"><button type="button" data-pause="${esc(machine.id)}" data-paused="${machine.probe_paused ? "1" : "0"}">${machine.probe_paused ? "继续探测" : "暂停探测"}</button> <button type="button" data-delete="${esc(machine.id)}" data-name="${esc(machine.name)}">删除</button></p>
-        <details class="stop-box" data-machine="${esc(machine.id)}" ${stopOpen ? "open" : ""}>
-          <summary>停探针命令（删机器后在 VPS 上跑）</summary>
-          <input class="stop-cmd" readonly value="${esc(STOP_CMD)}" />
-          <div class="actions"><button type="button" data-copy-stop="${esc(machine.id)}">复制</button></div>
-        </details>
-        ${installHtml(machine)}
-        <p class="meta footer-meta">${footerMeta}</p>
+      <footer class="card-foot">
+      <div class="danger-zone">
+        <h3>⚠ 删除这台机器（危险操作）</h3>
+        <div class="danger-steps">
+          <div class="danger-step"><span class="step-num">①</span><span class="step-text">先点「暂停探测」，让这台机器停止上报数据。${paused ? ` <span class="step-done">已暂停 ✓</span>` : ""}</span><button type="button" data-pause="${esc(machine.id)}" data-paused="${paused ? "1" : "0"}">${paused ? "恢复探测" : "暂停探测"}</button></div>
+          <div class="danger-step"><span class="step-num">②</span><span class="step-text">再点「删除机器」，把这台机器从面板上移除。${paused ? "" : ` <span class="step-hint">请先暂停探测</span>`}</span><button type="button" data-delete="${esc(machine.id)}" data-name="${esc(machine.name)}" ${paused ? "" : "disabled"}>删除机器</button></div>
+          <div class="danger-step"><span class="step-num">③</span><span class="step-text">最后在机器上跑下面的停探针命令，彻底停掉探针。${stopDoneHere ? ` <span class="step-done">已完成 ✓ 探针已停</span>` : ""}</span></div>
+        </div>
+        <div class="stop-box" data-machine="${esc(machine.id)}">
+          <div class="stop-head">
+            <button type="button" class="stop-toggle" data-stop-toggle="${esc(machine.id)}" aria-expanded="${stopOpen ? "true" : "false"}">③ 停探针命令：删机器后在机器上跑一次 <span class="caret">${stopOpen ? "▴" : "▾"}</span></button>
+            <button type="button" data-copy-stop="${esc(machine.id)}">复制</button>
+          </div>
+          <div class="stop-body" ${stopOpen ? "" : "hidden"}>
+            <p class="hint">在机器终端粘贴后按回车即可，不用改任何内容。</p>
+            <input class="stop-cmd" readonly value="${esc(STOP_CMD)}" />
+            <p class="hint">验证：再跑 ls ~/.j16tanzhen，显示“没有那个文件或目录”就是停干净了。</p>
+            <div class="actions"><button type="button" data-stop-done="${esc(machine.id)}">${stopDoneHere ? "已完成 ✓ 探针已停" : "我已在机器上跑完"}</button></div>
+          </div>
+        </div>
+      </div>
+      ${installHtml(machine)}
+      <p class="footer-meta">${footerMeta}</p>
       </footer>`;
-  // Card order (PR8, user-confirmed): identity (vendor/role/status + IP)
-  // -> machine + package (name + expiry visible, the rest folded)
-  // -> latency numbers + chart -> purity (its own module)
+  // Card order (PR9, user-confirmed, unchanged from PR8): identity
+  // (vendor/role/status + IP) -> machine + package (name + expiry visible,
+  // the rest folded) -> latency numbers + chart -> purity (its own module)
   // -> interconnect + route (one panel) -> delete/pause danger zone.
   // Latency numbers and chart styling are untouched.
   return `<article class="card" data-machine-id="${esc(machine.id)}">${head}${inventory}${latency}${purity}${netRoute}${footer}</article>`;
@@ -965,11 +1093,17 @@ function interconnectHtml(machine) {
     return a.avg_ms - b.avg_ms;
   });
   const max = Math.max(0, ...regions.map((r) => (typeof r.avg_ms === "number" ? r.avg_ms : 0)));
+  // PR9: five regions side by side in five equal columns — label on top,
+  // a 20px value with a coloured dot in the middle, the bar underneath.
+  // (No min–max is in the payload, so the bar still encodes the value;
+  // the backend would have to send min/max for a third line.)
   const bars = regions.map((region, index) => {
     const ok = typeof region.avg_ms === "number";
     const width = ok && max > 0 ? Math.max(4, Math.round((region.avg_ms / max) * 100)) : 0;
     const cls = !ok ? "failed" : index === 0 ? "fastest" : "";
-    return `<div class="ic-row ${cls}"><span class="ic-label">${esc(region.label)}</span><span class="ic-track"><span class="ic-fill" style="width:${width}%"></span></span><span class="ic-val">${esc(region.text)}</span></div>`;
+    const dotCls = !ok ? "failed" : region.avg_ms < 150 ? "good" : region.avg_ms <= 250 ? "warn" : "bad";
+    const val = ok ? `<span class="ic-val">${Math.round(region.avg_ms)}</span><span class="ic-unit"> ms</span>` : `<span class="ic-val">失败</span>`;
+    return `<div class="ic-row ${cls}"><span class="ic-label">${esc(region.label)}</span><span class="ic-val-row"><span class="ic-dot ${dotCls}"></span>${val}</span><span class="ic-track"><span class="ic-fill" style="width:${width}%"></span></span></div>`;
   }).join("");
   const measured = new Set(info.dayparts || []);
   const dots = Object.entries(DAYPART_LABELS).map(([id, label]) => `<span class="daypart-dot${measured.has(id) ? " measured" : ""}"><span class="dot"></span>${esc(label)}</span>`).join("");
@@ -1004,7 +1138,8 @@ function routeHtml(machine) {
     const exceptions = backtraceExceptions(report.rows);
     const exceptionChips = exceptions.map((row) => `<span class="chip exception-chip">⚠ ${esc(row.city)}${esc(ispName(row.isp))} ${esc(row.result)}</span>`).join("");
     return `<div class="route"><h4>回程</h4>
-      <p class="backtrace-summary"><span class="chip verdict-chip">${esc(backtraceSummary(report.rows))}</span> · ${esc(localTime(report.sampled_at))}${exceptionChips ? ` ${exceptionChips}` : ""}</p>
+      <p class="route-verdict">${esc(backtraceSummary(report.rows))}</p>
+      <p class="backtrace-summary">${esc(localTime(report.sampled_at))}${exceptionChips ? ` ${exceptionChips}` : ""}</p>
       <details class="backtrace-details"><summary>全部 ${report.rows.length} 行回程</summary>
       <table class="backtrace-table"><thead><tr><th>地区</th><th>运营商</th><th>目标</th><th>回程</th></tr></thead><tbody>${rows}</tbody></table>
       </details></div>`;
@@ -1099,7 +1234,7 @@ function machineMeta(machine) {
 // "机器和探测目标" admin section at the top of the page.
 function identityMeta(machine) {
   if (!showsIp(machine.role || "direct")) return "";
-  return `${machineMeta(machine)} · ${itdogHtml(machine)}`;
+  return `<span class="identity-ip">${machineMeta(machine)}</span> · ${itdogHtml(machine)}`;
 }
 
 function itdogHtml(machine) {
@@ -1119,13 +1254,22 @@ function purityBandColor(score) {
   return "var(--bad)";
 }
 
+// PR9: purity is the card's focus module — a 144px dial (the 48px one
+// was a decoration), a 36px score, a 20px verdict word, and a right
+// column with IP / ASN / location, tag chips (capped at 6, +N) and three
+// small indicators. The whole module jumps to IPpure on click.
+// NOTE on DESIGN.md §2.4: its ≥80-green / <50-red thresholds assume a
+// score where high = clean, but this panel's fraud_score is the opposite
+// (low = clean, "越低越干净"). The existing band mapping is kept
+// (≤25 较干净 / ≤50 一般 / ≤75 偏高 / >75 高风险) so good and bad are
+// never inverted; only the sizes and layout change here.
 function purityHtml(machine) {
   const purity = machine.purity || {};
   const detail = purity.detail || {};
   const lines = purityLines(machine);
   const score = purity.fraud_score;
   if (score == null) {
-    return `<section class="purity purity-top"><h3>纯净度</h3><div class="chips">${lines.map((line) => `<span class="chip">${esc(line)}</span>`).join("")}</div><a class="purity-link" href="https://my.ippure.com/" target="_blank" rel="noopener noreferrer">去 IPpure 查看 ↗</a></section>`;
+    return `<section class="purity purity-top"><h3>纯净度</h3><div class="chips">${lines.map((line) => `<span class="chip">${esc(line)}</span>`).join("")}</div><a class="purity-link" href="https://my.ippure.com/" target="_blank" rel="noopener noreferrer">在 IPpure 查看完整报告 ↗</a></section>`;
   }
   const ip = detail.ip || purity.ip || "";
   const residential = flag(detail.isResidential ?? purity.is_residential);
@@ -1133,29 +1277,46 @@ function purityHtml(machine) {
   const asn = detail.asn || purity.asn;
   const org = detail.asOrganization || purity.as_organization;
   const geo = [detail.country || detail.countryCode, detail.city].filter(Boolean).join(" ");
-  const facts = [];
-  if (ip) facts.push(`IP ${ip}`);
-  facts.push(residential === true ? "住宅" : residential === false ? "非住宅" : null);
-  facts.push(broadcast === true ? "广播地址" : broadcast === false ? "非广播" : null);
-  if (asn || org) facts.push(`ASN ${[asn, org].filter(Boolean).join(" ")}`);
-  if (geo) facts.push(geo);
+  const chips = [];
+  chips.push(residential === true ? "住宅" : residential === false ? "非住宅" : null);
+  chips.push(broadcast === true ? "广播地址" : broadcast === false ? "非广播" : null);
+  if (geo) chips.push(geo);
+  if (org) chips.push(org);
+  const shownChips = chips.filter(Boolean).slice(0, 6);
+  const extraChips = chips.filter(Boolean).length - shownChips.length;
   const band = purityBand(score);
   const color = purityBandColor(score);
   const frac = Math.max(0, Math.min(100, Number(score))) / 100;
-  const circ = 2 * Math.PI * 26;
+  const circ = 2 * Math.PI * 62;
   const dash = (frac * circ).toFixed(1);
   return `<section class="purity purity-top"><h3>纯净度</h3>
-    <div class="purity-dial" style="--band:${color}" role="img" aria-label="纯净度分数 ${esc(formatScore(score))}，${esc(band)}">
-      <svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true">
-        <circle cx="32" cy="32" r="26" fill="none" stroke="var(--line)" stroke-width="6" />
-        <circle cx="32" cy="32" r="26" fill="none" stroke="${color}" stroke-width="6" stroke-linecap="round"
-          stroke-dasharray="${dash} ${circ.toFixed(1)}" transform="rotate(-90 32 32)" />
-      </svg>
-      <span class="purity-score">${esc(formatScore(score))}</span>
+    <div class="purity-main">
+      <div class="purity-left">
+        <div class="purity-dial" style="--band:${color}" role="img" aria-label="纯净度分数 ${esc(formatScore(score))}，${esc(band)}">
+          <svg viewBox="0 0 160 160" width="144" height="144" aria-hidden="true">
+            <circle cx="80" cy="80" r="62" fill="none" stroke="var(--line)" stroke-width="10" />
+            <circle cx="80" cy="80" r="62" fill="none" stroke="${color}" stroke-width="10" stroke-linecap="round"
+              stroke-dasharray="${dash} ${circ.toFixed(1)}" transform="rotate(-90 80 80)" />
+          </svg>
+          <span class="purity-score">${esc(formatScore(score))}<span class="purity-per">/100</span></span>
+        </div>
+        <div class="purity-verdict"><span class="purity-band">${esc(band)}</span><span class="purity-note">越低越干净</span></div>
+      </div>
+      <div class="purity-right">
+        <div class="purity-facts-top">
+          <span class="purity-fact"><span class="purity-fact-label">IP</span><span class="purity-fact-value">${esc(ip || "—")}</span></span>
+          <span class="purity-fact"><span class="purity-fact-label">ASN</span><span class="purity-fact-value">${esc(asn ? `${asn} ${org || ""}`.trim() : "—")}</span></span>
+          <span class="purity-fact"><span class="purity-fact-label">位置</span><span class="purity-fact-value">${esc(geo || "—")}</span></span>
+        </div>
+        <div class="purity-facts">${[...shownChips.map((fact) => `<span class="chip">${esc(fact)}</span>`), ...(extraChips > 0 ? [`<span class="chip">+${extraChips}</span>`] : [])].join("")}</div>
+        <div class="purity-metrics">
+          <span class="purity-metric"><span class="purity-fact-label">欺诈分</span><span class="purity-metric-value">${esc(formatScore(score))}</span></span>
+          <span class="purity-metric"><span class="purity-fact-label">住宅</span><span class="purity-metric-value">${residential === true ? "是" : residential === false ? "否" : "—"}</span></span>
+          <span class="purity-metric"><span class="purity-fact-label">广播</span><span class="purity-metric-value">${broadcast === true ? "是" : broadcast === false ? "否" : "—"}</span></span>
+        </div>
+        <a class="purity-link" href="https://my.ippure.com/" target="_blank" rel="noopener noreferrer">在 IPpure 查看完整报告 ↗</a>
+      </div>
     </div>
-    <div class="purity-verdict"><span class="purity-band">${esc(band)}</span><span class="purity-note">越低越干净</span></div>
-    <a class="purity-link" href="https://my.ippure.com/" target="_blank" rel="noopener noreferrer">去 IPpure 查看 ↗</a>
-    <div class="purity-facts">${facts.filter(Boolean).map((fact) => `<span class="chip">${esc(fact)}</span>`).join("")}</div>
   </section>`;
 }
 
