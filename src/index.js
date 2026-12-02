@@ -1,11 +1,17 @@
 import {
+  HEARTBEAT_INTERVAL_MS,
   INTERCONNECT_RETENTION_MS,
+  MIN_PROBE_VERSION,
+  PURITY_INTERVAL_MS,
   inventoryView,
+  measurementSchedule,
+  measuresLatency,
   parseInterconnect,
   parseInventory,
   parseMachineOrder,
   presentInterconnect,
   probeInterconnectPayload,
+  purityDue,
   weekKey,
 } from "./logic.js";
 
@@ -79,39 +85,56 @@ async function panel(request, env) {
   if (auth) return auth;
   const now = new Date();
   const from = new Date(now.getTime() - RETENTION_MS);
-  const [machineRows, targetRows, measurementRows, routeRows, interconnectRows] = await Promise.all([
-    env.DB.prepare(
-      `SELECT m.id, m.name, m.created_at, m.last_seen_at, m.public_ipv4, m.check_port, m.role,
-              m.probe_paused, m.route_status, m.purity_json,
-              m.purity_fraud_score, m.purity_is_residential, m.purity_is_broadcast,
-              m.purity_ip, m.purity_asn, m.purity_as_organization, m.purity_reported_at,
-              m.plan_name, m.cpu_label, m.memory_label, m.traffic_label, m.expires_on,
-              m.fee_cents, m.fee_period, m.sort_order,
-              t.token_plain AS ingest_token
-       FROM machines m
-       LEFT JOIN ingest_tokens t ON t.machine_id = m.id
-       ORDER BY m.sort_order, m.name, m.id`,
-    ).all(),
-    env.DB.prepare("SELECT id, isp, label, host, port, created_at FROM targets").all(),
-    env.DB.prepare(
+  const machineRows = await env.DB.prepare(
+    `SELECT m.id, m.name, m.created_at, m.last_seen_at, m.public_ipv4, m.check_port, m.role,
+            m.probe_paused, m.route_status, m.purity_json,
+            m.purity_fraud_score, m.purity_is_residential, m.purity_is_broadcast,
+            m.purity_ip, m.purity_asn, m.purity_as_organization, m.purity_reported_at,
+            m.plan_name, m.cpu_label, m.memory_label, m.traffic_label, m.expires_on,
+            m.fee_cents, m.fee_period, m.sort_order,
+            t.token_plain AS ingest_token
+     FROM machines m
+     LEFT JOIN ingest_tokens t ON t.machine_id = m.id
+     ORDER BY m.sort_order, m.name, m.id`,
+  ).all();
+  // Role-based reads: landing/relay machines never write latency rows,
+  // so do not read measurements for them; landing never writes routes.
+  // This is the read-side half of the role-based measurement change —
+  // a landing/relay card used to scan the full 24-hour measurements
+  // table on every panel load.
+  const directIds = machineRows.results
+    .filter((machine) => measuresLatency(machine.role || "direct"))
+    .map((machine) => machine.id);
+  const routeIds = machineRows.results
+    .filter((machine) => (machine.role || "direct") !== "landing")
+    .map((machine) => machine.id);
+  const measurementQuery = directIds.length
+    ? env.DB.prepare(
       `SELECT machine_id, isp, bucket_start, total_count, fail_count,
               latency_min_ms, latency_max_ms, latency_sum_ms, probed_ip
        FROM measurements
-       WHERE bucket_start >= ?
+       WHERE bucket_start >= ? AND machine_id IN (${directIds.map(() => "?").join(",")})
        ORDER BY machine_id, isp, bucket_start`,
     )
-      .bind(from.toISOString())
-      .all(),
-    env.DB.prepare(
+      .bind(from.toISOString(), ...directIds)
+      .all()
+    : Promise.resolve({ results: [] });
+  const routeQuery = routeIds.length
+    ? env.DB.prepare(
       `SELECT machine_id, target_id, isp, sampled_at, hops_json, line_label
        FROM route_samples
-       WHERE sampled_at >= ?
+       WHERE sampled_at >= ? AND machine_id IN (${routeIds.map(() => "?").join(",")})
        ORDER BY sampled_at DESC`,
     )
-      .bind(from.toISOString())
-      .all(),
+      .bind(from.toISOString(), ...routeIds)
+      .all()
+    : Promise.resolve({ results: [] });
+  const [targetRows, measurementRows, routeRows, interconnectRows] = await Promise.all([
+    env.DB.prepare("SELECT id, isp, label, host, port, created_at FROM targets").all(),
+    measurementQuery,
+    routeQuery,
     env.DB.prepare(
-      `SELECT machine_id, region, daypart, sampled_at, avg_ms
+      `SELECT machine_id, region, daypart, week_key, sampled_at, avg_ms
        FROM interconnect_samples
        WHERE sampled_at >= ?
        ORDER BY sampled_at DESC`,
@@ -167,6 +190,8 @@ async function panel(request, env) {
 
   const interconnectByMachine = new Map();
   const seenInterconnect = new Set();
+  const filledByMachine = new Map();
+  const currentWeek = weekKey(now);
   for (const row of interconnectRows.results) {
     const key = `${row.machine_id}:${row.region}:${row.daypart}`;
     if (seenInterconnect.has(key)) continue;
@@ -177,6 +202,14 @@ async function panel(request, env) {
       interconnectByMachine.set(row.machine_id, list);
     }
     list.push(row);
+    if (row.week_key === currentWeek) {
+      let filled = filledByMachine.get(row.machine_id);
+      if (!filled) {
+        filled = new Set();
+        filledByMachine.set(row.machine_id, filled);
+      }
+      filled.add(row.daypart);
+    }
   }
 
   const machines = machineRows.results.map((machine) => ({
@@ -205,6 +238,15 @@ async function panel(request, env) {
     },
     inventory: inventoryView(machine, now),
     interconnect: presentInterconnect(machine.role || "direct", interconnectByMachine.get(machine.id) || []),
+    schedule: {
+      ...measurementSchedule(
+        machine.role || "direct",
+        machine.purity_reported_at,
+        [...(filledByMachine.get(machine.id) || [])],
+        now,
+      ),
+      interconnect_last: latestSampledAt(interconnectByMachine.get(machine.id) || []),
+    },
     series: seriesByMachine.get(machine.id) ?? emptySeries(),
   }));
 
@@ -434,7 +476,7 @@ async function probeConfig(request, env) {
   const now = new Date();
   const [targets, machine, interconnectTargets, filled] = await Promise.all([
     env.DB.prepare("SELECT id, isp, label, host, port FROM targets").all(),
-    env.DB.prepare("SELECT probe_paused, role FROM machines WHERE id = ?").bind(machineId).first(),
+    env.DB.prepare("SELECT probe_paused, role, purity_reported_at, purity_ip FROM machines WHERE id = ?").bind(machineId).first(),
     env.DB.prepare("SELECT id, label, host, port FROM interconnect_targets").all(),
     env.DB.prepare(
       "SELECT daypart FROM interconnect_samples WHERE machine_id = ? AND week_key = ?",
@@ -442,16 +484,32 @@ async function probeConfig(request, env) {
       .bind(machineId, weekKey(now))
       .all(),
   ]);
+  const role = machine?.role || "direct";
   const order = new Map(ISPS.map((isp, index) => [isp, index]));
+  // Role-based measurement: only direct machines receive latency
+  // targets. Landing/relay get an empty list, which the probe treats
+  // as "do not measure latency". Purity is daily for direct + landing
+  // (never relay); the probe also re-measures immediately when its
+  // egress IP changes. min_probe_version lets an old probe warn
+  // instead of silently keeping the 60-second full schedule.
   return json({
     machine_id: machineId,
+    role,
+    mode: measuresLatency(role) ? "full" : "sparse",
+    min_probe_version: MIN_PROBE_VERSION,
     paused: machine?.probe_paused === 1,
     method: "tcp",
-    targets: targets.results
-      .slice()
-      .sort((a, b) => order.get(a.isp) - order.get(b.isp))
-      .map((target) => ({ ...target, port: target.port ?? 80 })),
-    interconnect: probeInterconnectPayload(machine?.role || "direct", interconnectTargets.results, filled.results),
+    targets: measuresLatency(role)
+      ? targets.results
+        .slice()
+        .sort((a, b) => order.get(a.isp) - order.get(b.isp))
+        .map((target) => ({ ...target, port: target.port ?? 80 }))
+      : [],
+    purity_due: purityDue(role, machine?.purity_reported_at, now),
+    purity_ip: machine?.purity_ip || null,
+    purity_interval_seconds: PURITY_INTERVAL_MS / 1000,
+    heartbeat_interval_seconds: HEARTBEAT_INTERVAL_MS / 1000,
+    interconnect: probeInterconnectPayload(role, interconnectTargets.results, filled.results),
   });
 }
 
@@ -471,7 +529,13 @@ async function ingest(request, env) {
   if (routeStatus?.error) return json({ error: "invalid_route" }, 400);
   const interconnect = parseInterconnect(body.value?.interconnect);
   if (interconnect.error) return json({ error: interconnect.error }, 400);
-  if (!hasResults && !purity.purity && !hasRouteInput && !backtrace.rows && !routeStatus && !interconnect.report) {
+  // Heartbeat (landing/relay, every 10 min): no measurements, just
+  // "still alive" + the current egress IP so the probe can notice an
+  // IP change. Only updates last_seen_at — 1 row write.
+  const heartbeat = body.value?.heartbeat === true;
+  const egressIp = parseHeartbeatIp(body.value?.egress_ip);
+  if (egressIp?.error) return json({ error: "invalid_heartbeat" }, 400);
+  if (!hasResults && !purity.purity && !hasRouteInput && !backtrace.rows && !routeStatus && !interconnect.report && !heartbeat) {
     return json({ error: "invalid_results" }, 400);
   }
 
@@ -609,44 +673,45 @@ async function ingest(request, env) {
   }
   let interconnectCount = 0;
   if (interconnect.report) {
-    const machine = await env.DB.prepare("SELECT role FROM machines WHERE id = ?").bind(machineId).first();
-    if ((machine?.role || "direct") === "direct") {
-      const catalog = await env.DB.prepare("SELECT id, host FROM interconnect_targets").all();
-      const hosts = new Map(catalog.results.map((row) => [row.id, row.host]));
-      for (const sample of interconnect.report.samples) {
-        const host = hosts.get(sample.region);
-        if (!host) return json({ error: "invalid_interconnect" }, 400);
-        statements.push(
-          env.DB.prepare(
-            `INSERT INTO interconnect_samples (
-               machine_id, region, daypart, week_key, sampled_at, avg_ms, success_count, fail_count, host
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT (machine_id, region, daypart, week_key) DO UPDATE SET
-               sampled_at = excluded.sampled_at,
-               avg_ms = excluded.avg_ms,
-               success_count = excluded.success_count,
-               fail_count = excluded.fail_count,
-               host = excluded.host`,
-          ).bind(
-            machineId,
-            sample.region,
-            interconnect.report.daypart,
-            interconnect.report.week_key,
-            interconnect.report.at.toISOString(),
-            sample.avg_ms,
-            sample.success_count,
-            sample.fail_count,
-            host,
-          ),
-        );
-        interconnectCount += 1;
-      }
+    // Interconnect is no longer direct-only: landing and relay measure
+    // it on the same weekly cadence. The host is still validated
+    // against the server's own interconnect_targets catalog.
+    const catalog = await env.DB.prepare("SELECT id, host FROM interconnect_targets").all();
+    const hosts = new Map(catalog.results.map((row) => [row.id, row.host]));
+    for (const sample of interconnect.report.samples) {
+      const host = hosts.get(sample.region);
+      if (!host) return json({ error: "invalid_interconnect" }, 400);
+      statements.push(
+        env.DB.prepare(
+          `INSERT INTO interconnect_samples (
+             machine_id, region, daypart, week_key, sampled_at, avg_ms, success_count, fail_count, host
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (machine_id, region, daypart, week_key) DO UPDATE SET
+             sampled_at = excluded.sampled_at,
+             avg_ms = excluded.avg_ms,
+             success_count = excluded.success_count,
+             fail_count = excluded.fail_count,
+             host = excluded.host`,
+        ).bind(
+          machineId,
+          sample.region,
+          interconnect.report.daypart,
+          interconnect.report.week_key,
+          interconnect.report.at.toISOString(),
+          sample.avg_ms,
+          sample.success_count,
+          sample.fail_count,
+          host,
+        ),
+      );
+      interconnectCount += 1;
     }
   }
   if (statements.length === 0) return json({ error: "invalid_results" }, 400);
   await env.DB.batch(statements);
   return json({
     ok: true,
+    heartbeat,
     accepted,
     routes: routes.routes.length,
     backtrace: backtrace.rows ? backtrace.rows.length : 0,
@@ -675,6 +740,12 @@ async function purgeOldMeasurements(env) {
     env.DB.prepare("DELETE FROM route_samples WHERE sampled_at < ?").bind(cutoff),
     env.DB.prepare("DELETE FROM interconnect_samples WHERE sampled_at < ?").bind(interconnectCutoff),
   ]);
+}
+
+function parseHeartbeatIp(value) {
+  if (value == null || value === "") return { ip: null };
+  if (typeof value !== "string" || !isIp(value.trim())) return { error: true };
+  return { ip: value.trim() };
 }
 
 function parseRole(value) {
@@ -817,6 +888,14 @@ function isOffline(lastSeen, nowMs) {
   if (!lastSeen) return true;
   const seen = Date.parse(lastSeen);
   return !Number.isFinite(seen) || nowMs - seen > OFFLINE_AFTER_MS;
+}
+
+function latestSampledAt(rows) {
+  let latest = null;
+  for (const row of rows || []) {
+    if (row.sampled_at && (!latest || row.sampled_at > latest)) latest = row.sampled_at;
+  }
+  return latest;
 }
 
 function parseTargets(value) {

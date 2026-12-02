@@ -37,9 +37,89 @@ export const DAYPARTS = [
 const REGION_IDS = new Set(REGIONS.map((region) => region.id));
 const DAYPART_IDS = new Set(DAYPARTS.map((daypart) => daypart.id));
 
-export function showsInterconnect(role) {
+export const PURITY_INTERVAL_MS = 24 * 60 * 60 * 1000;
+export const HEARTBEAT_INTERVAL_MS = 10 * 60 * 1000;
+export const MIN_PROBE_VERSION = 2;
+
+// Role-based measurement (2026-12-02): only direct machines get the
+// 60-second three-network latency series. Landing skips latency and the
+// route; relay skips latency and purity. All three roles measure
+// interconnect on the existing weekly 4-daypart cadence, and
+// landing/relay stay visible with a 10-minute heartbeat that only
+// updates last_seen_at. Purity is daily for direct + landing, never
+// for relay. This is what keeps D1 writes under the free-tier limit:
+// a landing/relay machine drops from ~6500 rows/day to ~150/~850.
+export function measuresLatency(role) {
   return role === "direct";
 }
+
+export function measuresPurity(role) {
+  return role === "direct" || role === "landing";
+}
+
+export function measuresRoute(role) {
+  return role !== "landing";
+}
+
+export function showsInterconnect(role) {
+  return role === "direct" || role === "relay" || role === "landing";
+}
+
+export function purityDue(role, lastReportedAt, now = new Date()) {
+  if (!measuresPurity(role)) return false;
+  if (!lastReportedAt) return true;
+  const at = new Date(lastReportedAt);
+  if (!Number.isFinite(at.getTime())) return true;
+  return now.getTime() - at.getTime() >= PURITY_INTERVAL_MS;
+}
+
+export function nextPurityAt(lastReportedAt) {
+  if (!lastReportedAt) return null;
+  const at = new Date(lastReportedAt);
+  if (!Number.isFinite(at.getTime())) return null;
+  return new Date(at.getTime() + PURITY_INTERVAL_MS).toISOString();
+}
+
+// Next interconnect window not yet filled this ISO week: scan the four
+// dayparts from now forward (SGT). If the week is fully filled, the
+// next window is Monday morning of next week. Returns ISO or null.
+export function nextInterconnectAt(now, filledDayparts) {
+  const filled = new Set(Array.isArray(filledDayparts) ? filledDayparts : []);
+  const currentWeek = weekKey(now);
+  for (let dayOffset = 0; dayOffset < 8; dayOffset++) {
+    const day = new Date(now.getTime() + dayOffset * 86400000);
+    const parts = sgtParts(day);
+    const inCurrentWeek = weekKey(day) === currentWeek;
+    // Dayparts are listed morning-first, but late night (01:00) is
+    // chronologically first in the day, so take the earliest candidate.
+    let best = null;
+    for (const daypart of DAYPARTS) {
+      if (inCurrentWeek && filled.has(daypart.id)) continue;
+      const candidate = new Date(Date.UTC(parts.year, parts.month - 1, parts.day, daypart.startHour - 8, 0, 0));
+      if (candidate.getTime() <= now.getTime()) continue;
+      if (!best || candidate < best) best = candidate;
+    }
+    if (best) return best.toISOString();
+  }
+  return null;
+}
+
+// Per-machine measurement schedule, for /api/panel: what this role
+// measures, when purity was last measured / is next due, and the next
+// interconnect window. interconnect_last is filled in by the panel
+// handler from the week's samples.
+export function measurementSchedule(role, purityReportedAt, filledDayparts, now = new Date()) {
+  return {
+    measures_latency: measuresLatency(role),
+    measures_purity: measuresPurity(role),
+    measures_route: measuresRoute(role),
+    purity_last: purityReportedAt || null,
+    purity_next: measuresPurity(role) ? nextPurityAt(purityReportedAt) : null,
+    purity_due: purityDue(role, purityReportedAt, now),
+    interconnect_next: nextInterconnectAt(now, filledDayparts),
+  };
+}
+
 
 export function sgtParts(date) {
   const shifted = new Date(date.getTime() + SGT_OFFSET_MS);
@@ -110,7 +190,9 @@ export function presentInterconnect(role, samples) {
   if (!showsInterconnect(role)) return null;
   const byRegion = new Map();
   const seenDayparts = new Set();
+  let sampledAt = null;
   for (const sample of samples || []) {
+    if (sample.sampled_at && (!sampledAt || sample.sampled_at > sampledAt)) sampledAt = sample.sampled_at;
     if (!REGION_IDS.has(sample.region) || !DAYPART_IDS.has(sample.daypart)) continue;
     seenDayparts.add(sample.daypart);
     if (!byRegion.has(sample.region)) byRegion.set(sample.region, {});
@@ -133,6 +215,7 @@ export function presentInterconnect(role, samples) {
   const measured = DAYPARTS.filter((daypart) => seenDayparts.has(daypart.id));
   return {
     pending: measured.length === 0,
+    sampled_at: sampledAt,
     regions,
     dayparts: measured.map((daypart) => daypart.id),
     daypart_labels: measured.map((daypart) => daypart.label),

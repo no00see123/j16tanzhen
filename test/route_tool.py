@@ -158,7 +158,7 @@ class InstallScriptTest(unittest.TestCase):
         self.assertIn("info.hint", placeholder)
         self.assertNotIn("晚高峰明显高于深夜", placeholder)
         self.assertNotIn("人机", placeholder)
-        card_inventory = card.split("showsInterconnect", 1)[0]
+        card_inventory = card.split("return `<article", 1)[0]
         self.assertIn("inventoryHtml", card_inventory)
         self.assertNotIn("showsPurity(role) ? inventoryHtml", card)
 
@@ -214,6 +214,48 @@ class InterconnectScheduleTest(unittest.TestCase):
         state = {"done": ("2026-W48", "evening")}
         self.assertIsNone(probe.interconnect_due(inside, [], state))
         self.assertEqual(probe.interconnect_due(inside, ["morning"], {}), "evening")
+
+
+class RoleScheduleTest(unittest.TestCase):
+    def test_role_schedule_matrix(self):
+        self.assertEqual(
+            probe.role_schedule("direct"),
+            {"latency": True, "purity": True, "route": True, "heartbeat": False},
+        )
+        self.assertEqual(
+            probe.role_schedule("landing"),
+            {"latency": False, "purity": True, "route": False, "heartbeat": True},
+        )
+        self.assertEqual(
+            probe.role_schedule("relay"),
+            {"latency": False, "purity": False, "route": True, "heartbeat": True},
+        )
+        self.assertEqual(probe.role_schedule("unknown"), probe.role_schedule("direct"))
+        self.assertEqual(probe.role_schedule(None), probe.role_schedule("direct"))
+
+    def test_purity_is_daily_and_heartbeat_is_ten_minutes(self):
+        self.assertEqual(probe.PROBE_VERSION, 2)
+        self.assertEqual(probe.PURITY_INTERVAL, 86400)
+        self.assertEqual(probe.HEARTBEAT_INTERVAL, 600)
+        self.assertTrue(probe.purity_due(None, 1000))
+        self.assertFalse(probe.purity_due(1000, 1000 + 86399))
+        self.assertTrue(probe.purity_due(1000, 1000 + 86400))
+        self.assertTrue(probe.heartbeat_due(1000, 1000))
+        self.assertFalse(probe.heartbeat_due(1000, 999))
+
+    def test_ip_change_triggers_remeasure(self):
+        self.assertTrue(probe.egress_ip_changed("1.2.3.4", "5.6.7.8"))
+        self.assertFalse(probe.egress_ip_changed("1.2.3.4", "1.2.3.4"))
+        self.assertFalse(probe.egress_ip_changed("1.2.3.4", None))
+        self.assertFalse(probe.egress_ip_changed(None, "1.2.3.4"))
+
+    def test_purity_due_prefers_server_answer(self):
+        state = {"last_purity": None}
+        self.assertTrue(probe.purity_is_due({"purity_due": True}, state, 1000))
+        self.assertFalse(probe.purity_is_due({"purity_due": False}, state, 1000))
+        self.assertTrue(probe.purity_is_due({}, state, 1000))
+        state["last_purity"] = 1000
+        self.assertFalse(probe.purity_is_due({}, state, 1000 + 100))
 
 
 if __name__ == "__main__":
