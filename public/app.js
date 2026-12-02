@@ -973,13 +973,17 @@ function routeVerdict(machine) {
 function machineCard(machine, index = 0, total = 1, targets = []) {
   const role = machine.role || "direct";
   const identityLine = identityMeta(machine);
-  // PR8 module 3: the big coloured current values + the chart. Styling
-  // is untouched — these are the two things the user is happy with.
-  const latency = `
+  // Role-based measurement (2026-12-02): only direct machines have a
+  // latency series. Landing/relay cards have no latency module at all —
+  // no numbers, no chart. Styling is untouched.
+  const measuresLatency = machine.schedule?.measures_latency !== false;
+  const latency = measuresLatency
+    ? `
     <section class="latency">
       ${currentValuesHtml(machine)}
       <div class="chart-host" data-chart="${esc(machine.id)}"></div>
-    </section>`;
+    </section>`
+    : "";
   const purity = showsPurity(role) ? purityHtml(machine) : "";
   const route = showsRoute(role) ? routeHtml(machine) : "";
   const interconnect = showsInterconnect(role) ? interconnectHtml(machine) : "";
@@ -993,9 +997,14 @@ function machineCard(machine, index = 0, total = 1, targets = []) {
   // PR9 module 1, three zones: vendor + role + targets | IP:port + ITDOG
   // (a relay shows the route verdict here instead of an IP) | status word.
   const status = statusWord(machine);
-  const targetLine = (targets || []).length
-    ? (targets || []).map((target) => `${ispName(target.isp)} ${target.host}:${target.port ?? 80}`).join(" · ")
-    : "还没有共用探测目标";
+  const targetLine = measuresLatency
+    ? (targets || []).length
+      ? (targets || []).map((target) => `${ispName(target.isp)} ${target.host}:${target.port ?? 80}`).join(" · ")
+      : "还没有共用探测目标"
+    : "";
+  const targetLineHtml = measuresLatency
+    ? `<span class="target-line" title="${esc(targetLine)}">探测目标 ${esc(targetLine)}</span>`
+    : `<span class="target-line">不测三网延迟</span>`;
   const midLine = showsIp(role) ? identityLine : `回程：${esc(routeVerdict(machine))}`;
   const head = `
       <div class="card-head">
@@ -1007,7 +1016,7 @@ function machineCard(machine, index = 0, total = 1, targets = []) {
           </div>
           <div class="card-title">
             <h2>${esc(machine.name)}</h2>
-            <p class="head-sub"><span class="role-chip">${esc(roleName(role))}</span><span class="target-line" title="${esc(targetLine)}">探测目标 ${esc(targetLine)}</span></p>
+            <p class="head-sub"><span class="role-chip">${esc(roleName(role))}</span>${targetLineHtml}</p>
           </div>
         </div>
         <div class="head-mid">${midLine ? `<p class="identity-meta">${midLine}</p>` : ""}</div>
@@ -1054,7 +1063,8 @@ function machineCard(machine, index = 0, total = 1, targets = []) {
       </footer>`;
   // Card order (PR9, user-confirmed, unchanged from PR8): identity
   // (vendor/role/status + IP) -> machine + package (name + expiry visible,
-  // the rest folded) -> latency numbers + chart -> purity (its own module)
+  // the rest folded) -> latency numbers + chart (direct only; landing
+  // and relay have no latency module) -> purity (its own module)
   // -> interconnect + route (one panel) -> delete/pause danger zone.
   // Latency numbers and chart styling are untouched.
   return `<article class="card" data-machine-id="${esc(machine.id)}">${head}${inventory}${latency}${purity}${netRoute}${footer}</article>`;
@@ -1073,7 +1083,24 @@ function showsRoute(role) {
 }
 
 function showsInterconnect(role) {
-  return role === "direct";
+  // Role-based measurement (2026-12-02): interconnect is measured for
+  // every role on the weekly cadence, so it is shown for every role.
+  return role === "direct" || role === "relay" || role === "landing";
+}
+
+// "上次测 / 下次" line for the purity and interconnect modules. No new
+// styling: it reuses the existing .hint class and localTime format.
+function scheduleLine(machine, kind) {
+  const schedule = machine.schedule || {};
+  if (kind === "purity") {
+    if (schedule.measures_purity === false) return "";
+    const last = schedule.purity_last ? localTime(schedule.purity_last) : "还没测过";
+    const next = schedule.purity_next ? localTime(schedule.purity_next) : "待测";
+    return `<p class="hint">纯净度每天测一次 · 上次测 ${esc(last)} · 下次 ${esc(next)}</p>`;
+  }
+  const last = schedule.interconnect_last ? localTime(schedule.interconnect_last) : "还没测过";
+  const next = schedule.interconnect_next ? localTime(schedule.interconnect_next) : "待测";
+  return `<p class="hint">国际互联每周测一次 · 上次测 ${esc(last)} · 下次 ${esc(next)}</p>`;
 }
 
 // Interconnect as a visual: 5 regions as horizontal bars, sorted fastest
@@ -1085,7 +1112,7 @@ const DAYPART_LABELS = { morning: "早间", afternoon: "午间", evening: "晚�
 function interconnectHtml(machine) {
   const info = machine.interconnect;
   if (!info || info.pending) {
-    return `<div class="interconnect"><h4>国际互联</h4><p class="hint">等待第一次国际互联探测。</p><p class="hint ic-method">VPS → Vultr 测速点 TCP 443，每时段 12 次取平均；不是测网站/测速。</p></div>`;
+    return `<div class="interconnect"><h4>国际互联</h4><p class="hint">等待第一次国际互联探测。</p><p class="hint ic-method">VPS → Vultr 测速点 TCP 443，每时段 12 次取平均；不是测网站/测速。</p>${scheduleLine(machine, "interconnect")}</div>`;
   }
   const regions = (info.regions || []).slice().sort((a, b) => {
     if (typeof a.avg_ms !== "number") return 1;
@@ -1112,6 +1139,7 @@ function interconnectHtml(machine) {
     <div class="ic-bars">${bars}</div>
     <div class="ic-foot"><span class="daypart-dots">${dots}</span>${hint}</div>
     <p class="hint ic-method">VPS → Vultr 测速点 TCP 443，每时段 12 次取平均；不是测网站/测速。</p>
+    ${scheduleLine(machine, "interconnect")}
   </div>`;
 }
 
@@ -1195,9 +1223,9 @@ function roleName(role) {
 }
 
 function roleHint(role) {
-  if (role === "relay") return "中转：看延迟和回程，不看 IP 纯净度。";
-  if (role === "landing") return "落地：看 IP 纯净度，不看回程。";
-  return "直连：看 IP 纯净度、回程和国际互联。";
+  if (role === "relay") return "中转：不测延迟和 IP，只看回程和国际互联。";
+  if (role === "landing") return "落地：不测延迟和回程，IP 每天测，国际互联每周测。";
+  return "直连：延迟 60 秒测，IP 每天测，回程和国际互联照常。";
 }
 
 function overviewTable(data) {
@@ -1269,7 +1297,7 @@ function purityHtml(machine) {
   const lines = purityLines(machine);
   const score = purity.fraud_score;
   if (score == null) {
-    return `<section class="purity purity-top"><h3>纯净度</h3><div class="chips">${lines.map((line) => `<span class="chip">${esc(line)}</span>`).join("")}</div><a class="purity-link" href="https://my.ippure.com/" target="_blank" rel="noopener noreferrer">在 IPpure 查看完整报告 ↗</a></section>`;
+    return `<section class="purity purity-top"><h3>纯净度</h3><div class="chips">${lines.map((line) => `<span class="chip">${esc(line)}</span>`).join("")}</div>${scheduleLine(machine, "purity")}<a class="purity-link" href="https://my.ippure.com/" target="_blank" rel="noopener noreferrer">在 IPpure 查看完整报告 ↗</a></section>`;
   }
   const ip = detail.ip || purity.ip || "";
   const residential = flag(detail.isResidential ?? purity.is_residential);
@@ -1314,6 +1342,7 @@ function purityHtml(machine) {
           <span class="purity-metric"><span class="purity-fact-label">住宅</span><span class="purity-metric-value">${residential === true ? "是" : residential === false ? "否" : "—"}</span></span>
           <span class="purity-metric"><span class="purity-fact-label">广播</span><span class="purity-metric-value">${broadcast === true ? "是" : broadcast === false ? "否" : "—"}</span></span>
         </div>
+        ${scheduleLine(machine, "purity")}
         <a class="purity-link" href="https://my.ippure.com/" target="_blank" rel="noopener noreferrer">在 IPpure 查看完整报告 ↗</a>
       </div>
     </div>

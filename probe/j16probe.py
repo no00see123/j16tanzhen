@@ -4,6 +4,13 @@
 Uses the Python 3 standard library only. Latency is a TCP connect to the
 target port, not ICMP. IPpure is queried from this host so the score is the
 VPS egress address, not the panel's.
+
+Measurement is role-based (2026-12-02): only direct machines run the
+60-second latency series. Landing skips latency and the route, relay
+skips latency and purity; both send a 10-minute heartbeat instead.
+Purity is daily for direct + landing, re-measured at once if the
+egress IP changes. Interconnect keeps its weekly 4-daypart cadence
+for every role.
 """
 
 import argparse
@@ -31,6 +38,40 @@ DAYPARTS = (
     ("late", 1, 4),
 )
 BURST_COUNT = 12
+PROBE_VERSION = 2
+HEARTBEAT_INTERVAL = 600
+PURITY_INTERVAL = 86400
+
+# Role-based measurement (2026-12-02): only direct measures the
+# 60-second latency series. Landing skips latency + route; relay skips
+# latency + purity. All roles measure interconnect weekly; landing and
+# relay send a 10-minute heartbeat instead of latency rounds.
+ROLE_SCHEDULE = {
+    "direct": {"latency": True, "purity": True, "route": True, "heartbeat": False},
+    "landing": {"latency": False, "purity": True, "route": False, "heartbeat": True},
+    "relay": {"latency": False, "purity": False, "route": True, "heartbeat": True},
+}
+
+
+def role_schedule(role):
+    return ROLE_SCHEDULE.get(role or "direct", ROLE_SCHEDULE["direct"])
+
+
+def purity_due(last_reported, now):
+    # last_reported: epoch seconds of the last purity report, or None.
+    if last_reported is None:
+        return True
+    return now - last_reported >= PURITY_INTERVAL
+
+
+def heartbeat_due(next_heartbeat, now):
+    return now >= next_heartbeat
+
+
+def egress_ip_changed(current_ip, known_ip):
+    if not current_ip or not known_ip:
+        return False
+    return current_ip != known_ip
 
 
 def main():
@@ -51,14 +92,18 @@ def main():
     if not panel.startswith(("http://", "https://")) or not token:
         raise SystemExit("需要 --panel 和 --token，或写入 config JSON。")
     backtrace_path = config.get("backtrace") or os.environ.get("J16_BACKTRACE") or default_backtrace_path()
-    next_route = 0.0
-    interconnect_state = {}
+    state = {
+        "next_route": 0.0,
+        "next_heartbeat": 0.0,
+        "last_ip": None,
+        "last_purity": None,
+        "interconnect": {},
+        "version_warned": False,
+    }
     while True:
         interval = probe_interval(read_interval(args))
         try:
-            paused, next_route = run_once(
-                panel, token, timeout, route_interval, next_route, backtrace_path, interconnect_state
-            )
+            paused = run_once(panel, token, timeout, route_interval, state, backtrace_path)
         except Exception as exc:
             print(f"probe round failed: {exc}", file=sys.stderr)
             paused = False
@@ -106,49 +151,108 @@ def probe_interval(value):
     return value
 
 
-def run_once(panel, token, timeout, route_interval, next_route, backtrace_path="", interconnect_state=None):
-    if interconnect_state is None:
-        interconnect_state = {}
+def purity_is_due(config, state, now):
+    # The server knows the last stored purity report, so its answer is
+    # authoritative when present. An older server has no such field;
+    # then the probe falls back to its own last fetch.
+    if isinstance(config.get("purity_due"), bool):
+        return config["purity_due"]
+    return purity_due(state.get("last_purity"), now)
+
+
+def send_heartbeat_if_due(panel, token, timeout, config, schedule, state):
+    # Landing/relay only, every 10 minutes, including while paused so
+    # paused is never mistaken for offline. The heartbeat itself only
+    # updates last_seen_at on the server (1 row write). It also fetches
+    # the current egress IP: if the IP changed, the fresh purity report
+    # goes out immediately instead of waiting for the daily check.
+    if not schedule.get("heartbeat"):
+        return
+    now = time.time()
+    if not heartbeat_due(state.get("next_heartbeat") or 0.0, now):
+        return
+    state["next_heartbeat"] = now + HEARTBEAT_INTERVAL
+    payload = {"heartbeat": True}
+    known_ip = config.get("purity_ip") or state.get("last_ip")
+    current = fetch_purity(timeout)
+    if current and current.get("ip"):
+        payload["egress_ip"] = current["ip"]
+        if schedule.get("purity") and egress_ip_changed(current["ip"], known_ip):
+            payload["purity"] = current
+            state["last_purity"] = now
+            print(f"egress ip changed {known_ip} -> {current['ip']}; purity re-measured")
+        state["last_ip"] = current["ip"]
+    try:
+        response = request_json(f"{panel}/api/ingest", token, payload, timeout=max(timeout, 10))
+    except Exception as exc:
+        print(f"heartbeat: {exc}", file=sys.stderr)
+        return
+    print(f"heartbeat ok={response.get('ok')}")
+
+
+def run_once(panel, token, timeout, route_interval, state, backtrace_path=""):
+    if state is None:
+        state = {}
+    state.setdefault("interconnect", {})
+    state.setdefault("next_heartbeat", 0.0)
+    state.setdefault("next_route", 0.0)
     config = request_json(f"{panel}/api/probe/config", token, timeout=timeout)
+    role = config.get("role") or "direct"
+    schedule = role_schedule(role)
+    min_version = config.get("min_probe_version")
+    if min_version and PROBE_VERSION < min_version and not state.get("version_warned"):
+        state["version_warned"] = True
+        print(f"探针版本 {PROBE_VERSION} 低于面板要求的 {min_version}，请重新执行安装命令更新探针。", file=sys.stderr)
     if config.get("paused"):
+        send_heartbeat_if_due(panel, token, timeout, config, schedule, state)
         print("probe paused")
-        return True, next_route
-    targets = config.get("targets") or []
+        return True
+    now = time.time()
     results = []
-    for target in targets:
-        ok, latency, probed = tcp_ping(target["host"], int(target.get("port") or 80), timeout)
-        item = {"target_id": target["id"], "ok": ok, "method": "tcp"}
-        if ok:
-            item["latency_ms"] = round(latency, 3)
-        if probed:
-            item["probed_ip"] = probed
-        results.append(item)
-        state = f"{latency:.1f} ms" if ok else "fail"
-        print(f"{target.get('isp')} {target['host']}:{target.get('port') or 80} {state}")
+    if schedule["latency"]:
+        targets = config.get("targets") or []
+        for target in targets:
+            ok, latency, probed = tcp_ping(target["host"], int(target.get("port") or 80), timeout)
+            item = {"target_id": target["id"], "ok": ok, "method": "tcp"}
+            if ok:
+                item["latency_ms"] = round(latency, 3)
+            if probed:
+                item["probed_ip"] = probed
+            results.append(item)
+            state_text = f"{latency:.1f} ms" if ok else "fail"
+            print(f"{target.get('isp')} {target['host']}:{target.get('port') or 80} {state_text}")
     payload = {}
     if results:
         payload["results"] = results
-    purity = fetch_purity(timeout)
-    if purity:
-        payload["purity"] = purity
-        print(f"ippure fraudScore={purity.get('fraudScore')} ip={purity.get('ip')}")
-    else:
-        print("ippure unavailable; latency report continues", file=sys.stderr)
+    # Purity is daily for direct + landing, only when due; relay never
+    # measures it. (Before this change it was fetched and stored every
+    # 60 seconds on every machine — 1440 writes a day each.)
+    if schedule["purity"] and purity_is_due(config, state, now):
+        purity = fetch_purity(timeout)
+        if purity:
+            payload["purity"] = purity
+            state["last_purity"] = now
+            if purity.get("ip"):
+                state["last_ip"] = purity["ip"]
+            print(f"ippure fraudScore={purity.get('fraudScore')} ip={purity.get('ip')}")
+        else:
+            print("ippure unavailable; latency report continues", file=sys.stderr)
     if payload:
         response = request_json(f"{panel}/api/ingest", token, payload, timeout=max(timeout, 10))
         print(f"ingest accepted={response.get('accepted')}")
-    else:
+    elif not schedule["heartbeat"]:
         print("nothing to report", file=sys.stderr)
-    maybe_interconnect(panel, token, timeout, config, interconnect_state)
-    if route_interval > 0 and time.time() >= next_route:
+    send_heartbeat_if_due(panel, token, timeout, config, schedule, state)
+    maybe_interconnect(panel, token, timeout, config, state["interconnect"])
+    if schedule["route"] and route_interval > 0 and now >= state["next_route"]:
         status, rows = collect_backtrace(backtrace_path)
         body = {"route_status": status}
         if rows:
             body["backtrace"] = rows
         route_response = request_json(f"{panel}/api/ingest", token, body, timeout=max(timeout, 30))
         print(f"backtrace status={status} rows={route_response.get('backtrace')}")
-        next_route = time.time() + max(60, route_interval)
-    return False, next_route
+        state["next_route"] = time.time() + max(60, route_interval)
+    return False
 
 
 def as_sgt(when):

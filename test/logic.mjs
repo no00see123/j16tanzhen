@@ -3,6 +3,9 @@ import {
   BURST_MIN,
   DAYPARTS,
   EXPIRY_SOON_DAYS,
+  HEARTBEAT_INTERVAL_MS,
+  MIN_PROBE_VERSION,
+  PURITY_INTERVAL_MS,
   REGIONS,
   daypartAt,
   eveningHint,
@@ -10,12 +13,19 @@ import {
   inDaypart,
   inventoryLines,
   inventoryView,
+  measurementSchedule,
+  measuresLatency,
+  measuresPurity,
+  measuresRoute,
+  nextInterconnectAt,
+  nextPurityAt,
   normalizeFeeAmount,
   parseInterconnect,
   parseInventory,
   parseMachineOrder,
   presentInterconnect,
   probeInterconnectPayload,
+  purityDue,
   weekKey,
 } from "../src/logic.js";
 
@@ -118,8 +128,18 @@ assert(failedRegion.regions[1].text === "—", "other regions stay blank");
 assert(failedRegion.hint == null, "a failed burst does not invent a comparison");
 assert(presentInterconnect("direct", []).pending === true, "no samples is the waiting state");
 assert(presentInterconnect("direct", []).hint == null, "waiting state has no hint");
-assert(presentInterconnect("relay", [{ region: "sg", daypart: "evening", avg_ms: 80 }]) == null, "relay hides interconnect");
-assert(presentInterconnect("landing", [{ region: "sg", daypart: "evening", avg_ms: 80 }]) == null, "landing hides interconnect");
+// Role-based measurement: interconnect is now measured (and shown) for
+// every role, on the same weekly cadence — it is no longer direct-only.
+for (const role of ["relay", "landing"]) {
+  const shown = presentInterconnect(role, [{ region: "sg", daypart: "evening", avg_ms: 80 }]);
+  assert(shown && shown.pending === false, `${role} now shows interconnect`);
+  assert(shown.regions[0].text === "80 ms", `${role} sg average ${shown.regions[0].text}`);
+}
+const timed = presentInterconnect("direct", [
+  { region: "sg", daypart: "evening", avg_ms: 80, sampled_at: "2026-11-29T12:00:00Z" },
+  { region: "sg", daypart: "late", avg_ms: 30, sampled_at: "2026-11-28T17:00:00Z" },
+]);
+assert(timed.sampled_at === "2026-11-29T12:00:00Z", `latest interconnect sample ${timed.sampled_at}`);
 
 const targets = [
   { id: "eu", label: "欧洲", host: "fra-de-ping.vultr.com", port: 443 },
@@ -130,9 +150,46 @@ assert(directConfig.enabled === true, "direct probes are enabled");
 assert(directConfig.regions.map((region) => region.id).join(",") === "sg,eu", directConfig.regions.map((region) => region.id).join(","));
 assert(directConfig.filled.join(",") === "evening", "filled dayparts are unique");
 for (const role of ["relay", "landing"]) {
-  const hidden = probeInterconnectPayload(role, targets, [{ daypart: "evening" }]);
-  assert(hidden.enabled === false && hidden.regions.length === 0, `${role} must not receive targets`);
+  const enabled = probeInterconnectPayload(role, targets, [{ daypart: "evening" }]);
+  assert(enabled.enabled === true && enabled.regions.length === 2, `${role} now receives interconnect targets`);
 }
+
+// Role-based measurement (2026-12-02): only direct gets the latency
+// series; purity is daily for direct + landing, never relay; the route
+// is skipped only for landing; interconnect is shown for every role.
+assert(measuresLatency("direct") === true, "direct measures latency");
+assert(measuresLatency("relay") === false && measuresLatency("landing") === false, "relay/landing do not measure latency");
+assert(measuresPurity("direct") === true && measuresPurity("landing") === true, "direct + landing measure purity");
+assert(measuresPurity("relay") === false, "relay never measures purity");
+assert(measuresRoute("direct") === true && measuresRoute("relay") === true, "direct + relay measure the route");
+assert(measuresRoute("landing") === false, "landing never measures the route");
+assert(PURITY_INTERVAL_MS === 24 * 60 * 60 * 1000, "purity is daily");
+assert(HEARTBEAT_INTERVAL_MS === 10 * 60 * 1000, "heartbeat is 10 minutes");
+assert(MIN_PROBE_VERSION === 2, "probe version gate");
+
+const purityNow = new Date("2026-11-30T12:00:00Z");
+assert(purityDue("direct", null, purityNow) === true, "never measured means due");
+assert(purityDue("direct", "2026-11-30T11:00:00Z", purityNow) === false, "measured an hour ago is not due");
+assert(purityDue("direct", "2026-11-29T12:00:00Z", purityNow) === true, "measured 24h ago is due");
+assert(purityDue("relay", null, purityNow) === false, "relay purity is never due");
+assert(nextPurityAt("2026-11-29T12:00:00Z") === "2026-11-30T12:00:00.000Z", "next purity is 24h after the last");
+assert(nextPurityAt(null) == null, "no last measurement means no next time yet");
+
+assert(nextInterconnectAt(new Date("2026-11-29T10:00:00Z"), []) === "2026-11-29T11:00:00.000Z", "next window is this evening");
+assert(nextInterconnectAt(new Date("2026-11-29T10:00:00Z"), ["evening"]) === "2026-11-29T17:00:00.000Z", "a filled evening moves to Monday's late-night window");
+assert(nextInterconnectAt(new Date("2026-11-28T16:30:00Z"), []) === "2026-11-28T17:00:00.000Z", "late night is the next window after midnight SGT");
+assert(nextInterconnectAt(new Date("2026-11-29T12:00:00Z"), ["morning", "afternoon", "evening", "late"]) === "2026-11-29T17:00:00.000Z", "a full week moves to next week's late-night window");
+
+const landingSchedule = measurementSchedule("landing", "2026-11-29T12:00:00Z", ["morning"], new Date("2026-11-29T12:00:00Z"));
+assert(landingSchedule.measures_latency === false, "landing schedule has no latency");
+assert(landingSchedule.measures_purity === true && landingSchedule.measures_route === false, "landing schedule: purity yes, route no");
+assert(landingSchedule.purity_next === "2026-11-30T12:00:00.000Z", "landing next purity");
+assert(landingSchedule.purity_due === false, "landing purity measured just now is not due");
+assert(landingSchedule.interconnect_next === "2026-11-29T17:00:00.000Z", "landing next interconnect is Monday's late-night window");
+const relaySchedule = measurementSchedule("relay", null, [], new Date("2026-11-29T12:00:00Z"));
+assert(relaySchedule.measures_latency === false && relaySchedule.measures_purity === false, "relay schedule measures neither latency nor purity");
+assert(relaySchedule.measures_route === true, "relay schedule keeps the route");
+assert(relaySchedule.purity_next == null && relaySchedule.purity_due === false, "relay has no purity schedule");
 
 const today = new Date("2026-11-29T16:00:00Z");
 const yearly = inventoryView({
@@ -244,6 +301,13 @@ assert(worker.includes('PUT /api/admin/machines/order'), "reorder endpoint exist
 assert(worker.includes("ORDER BY m.sort_order, m.name, m.id"), "panel must return machines in sort_order");
 assert(worker.includes("MAX(sort_order)"), "new machines go to the end of the order");
 assert(worker.includes("INTERCONNECT_RETENTION_MS"), "interconnect retention is separate from 24-hour charts");
+assert(worker.includes("heartbeat"), "ingest must accept heartbeats");
+assert(worker.includes("min_probe_version"), "config must tell probes the minimum version");
+assert(worker.includes("purity_due"), "config must say whether purity is due");
+assert(worker.includes("measuresLatency"), "panel/config must gate latency on role");
+assert(!worker.includes('(machine?.role || "direct") === "direct"'), "the direct-only interconnect gate must be gone");
+assert(worker.includes("directIds"), "panel must skip measurements for landing/relay");
+assert(worker.includes("measurementSchedule"), "panel must return the per-machine schedule");
 assert(!/PANEL_SECRET\s*[:=]\s*["']/.test(worker), "worker must not assign a secret");
 
 console.log("logic tests passed");
