@@ -14,6 +14,7 @@ for every role.
 """
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -525,14 +527,59 @@ def is_backtrace_result(result):
     return any(token in result for token in ("163", "CN2", "4837", "9929", "CMI", "CMIN2", "测试超时", "普通", "优质"))
 
 
-def fetch_purity(timeout):
-    request = urllib.request.Request(PURITY_URL, headers={"user-agent": USER_AGENT, "accept": "application/json"})
+class _IPv4HTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection that resolves the host to IPv4 only.
+
+    IPpure does not score IPv6, so on a dual-stack host the default
+    route can return an IPv6 address with fraudScore None. Forcing
+    IPv4 makes the score the machine's IPv4 egress address.
+    """
+
+    def connect(self):
+        infos = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)
+        if not infos:
+            raise OSError(f"no IPv4 address for {self.host}")
+        self.sock = socket.create_connection(infos[0][4], self.timeout, self.source_address)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if self._tunnel_host:
+            self._tunnel()
+        server_hostname = self._tunnel_host if self._tunnel_host else self.host
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+
+
+def _fetch_purity_over_ipv4(timeout):
+    parsed = urllib.parse.urlparse(PURITY_URL)
+    conn = _IPv4HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=timeout)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            data = json.load(response)
-    except (OSError, urllib.error.URLError, json.JSONDecodeError, TimeoutError) as exc:
-        print(f"ippure: {exc}", file=sys.stderr)
-        return None
+        conn.request(
+            "GET",
+            parsed.path or "/",
+            headers={"user-agent": USER_AGENT, "accept": "application/json"},
+        )
+        response = conn.getresponse()
+        if response.status != 200:
+            raise OSError(f"ippure ipv4 http {response.status}")
+        return json.load(response)
+    finally:
+        conn.close()
+
+
+def fetch_purity(timeout):
+    try:
+        data = _fetch_purity_over_ipv4(timeout)
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, TimeoutError, ValueError) as exc:
+        print(f"ippure (ipv4): {exc}", file=sys.stderr)
+        data = None
+    if data is None:
+        # IPv6-only host, or IPv4 blocked: fall back to the default route.
+        # This may return an IPv6 address with no score.
+        request = urllib.request.Request(PURITY_URL, headers={"user-agent": USER_AGENT, "accept": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                data = json.load(response)
+        except (OSError, urllib.error.URLError, json.JSONDecodeError, TimeoutError) as exc:
+            print(f"ippure: {exc}", file=sys.stderr)
+            return None
     if not isinstance(data, dict):
         return None
     kept = {}

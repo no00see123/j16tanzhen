@@ -50,7 +50,7 @@ document.addEventListener("click", (event) => {
     // PR9: the whole purity module jumps to IPpure (its own link does the
     // same thing on its own, so it is excluded from the block click).
     if (event.target.closest(".purity-top") && !event.target.closest("a, summary, input")) {
-      window.open("https://my.ippure.com/", "_blank", "noopener");
+      window.open("https://ippure.com/", "_blank", "noopener");
     }
     return;
   }
@@ -1326,7 +1326,7 @@ function purityHtml(machine) {
   const lines = purityLines(machine);
   const score = purity.fraud_score;
   if (score == null) {
-    return `<section class="purity purity-top"><h3>纯净度</h3><div class="chips">${lines.map((line) => `<span class="chip">${esc(line)}</span>`).join("")}</div>${scheduleLine(machine, "purity")}<a class="purity-link" href="https://my.ippure.com/" target="_blank" rel="noopener noreferrer">在 IPpure 查看完整报告 ↗</a></section>`;
+    return `<section class="purity purity-top"><h3>纯净度</h3><div class="chips">${lines.map((line) => `<span class="chip">${esc(line)}</span>`).join("")}</div>${scheduleLine(machine, "purity")}<a class="purity-link" href="https://ippure.com/" target="_blank" rel="noopener noreferrer">在 IPpure 查看完整报告 ↗</a></section>`;
   }
   const ip = detail.ip || purity.ip || "";
   const residential = flag(detail.isResidential ?? purity.is_residential);
@@ -1372,7 +1372,7 @@ function purityHtml(machine) {
           <span class="purity-metric"><span class="purity-fact-label">广播</span><span class="purity-metric-value">${broadcast === true ? "是" : broadcast === false ? "否" : "—"}</span></span>
         </div>
         ${scheduleLine(machine, "purity")}
-        <a class="purity-link" href="https://my.ippure.com/" target="_blank" rel="noopener noreferrer">在 IPpure 查看完整报告 ↗</a>
+        <a class="purity-link" href="https://ippure.com/" target="_blank" rel="noopener noreferrer">在 IPpure 查看完整报告 ↗</a>
       </div>
     </div>
   </section>`;
