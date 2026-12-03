@@ -124,7 +124,7 @@ assert(appCode.includes("ic-row") && appCode.includes("ic-fill"), "interconnect 
 assert(appCode.includes("daypart-dot"), "interconnect must show measured dayparts as dots");
 assert(appCode.includes("ic-hint-badge"), "evening-vs-late hint is a small badge, not a paragraph");
 assert(appCode.includes('id="add-machine-top"'), "add-machine button must be in the top toolbar");
-assert(appCode.includes("adminOpen"), "admin open state must survive the 60s refresh");
+assert(appCode.includes("adminOpen"), "admin open state must survive the 5-minute refresh");
 // Purity/interconnect/inventory still carry every field (visual, not dropped).
 assert(appCode.includes("purityLines"), "purity fields still come from purityLines");
 assert(appCode.includes("ASN ${"), "purity must still show ASN");
@@ -157,7 +157,7 @@ assert(appCode.includes("/api/admin/machines/order"), "reorder must save to the 
 assert(appCode.includes("data-move-up") && appCode.includes("data-move-down"), "↑ ↓ buttons are the touch fallback");
 assert(appCode.includes("已保存排序"), "a saved order must be confirmed visibly");
 assert(appCode.includes("排序没保存"), "a failed save must be shown, not silent");
-assert(appCode.includes("draggingId"), "a drag in progress must block the 60s refresh");
+assert(appCode.includes("draggingId"), "a drag in progress must block the 5-minute refresh");
 assert(appCode.includes("data-machine-id"), "cards must carry their machine id for reordering");
 assert(appCode.includes("sort-hint"), "the sort hint must be visible, not hidden");
 assert(cssCode.includes(".drag-handle"), "drag handle needs styling");
@@ -216,3 +216,16 @@ assert(cssCode.includes("width: 144px"), "purity dial CSS must be 144px");
 assert(cssCode.includes("font-size: 36px"), "latency numbers must be 36px");
 assert(!/font-size: 11px/.test(cssCode), "no 11px text may remain in the card CSS (PR9)");
 console.log("ui-pr1 PR9 checks passed");
+
+// PR10 (PR #22): panel read quota — the auto poll runs at 5 minutes
+// (data only changes every 5 minutes), and only an explicit refresh or
+// a refresh after a mutation bypasses the server cache.
+assert(appCode.includes("}, 300000)"), "auto poll must run every 5 minutes, not 60s");
+assert(appCode.includes('"/api/panel?fresh=1"'), "a fresh refresh must ask the server with ?fresh=1");
+assert(appCode.includes("refresh(true)"), "manual refresh and post-mutation refreshes must bypass the cache");
+// PR10 (PR #22): fee currency — USD / CNY / CAD select next to the fee,
+// default USD; the card uses the server display string when present.
+assert(appCode.includes('name="fee_currency"'), "inventory form needs a currency select");
+assert(appCode.includes("加拿大元 C$"), "currency select must offer CAD");
+assert(appCode.includes("fee_display"), "card price must use the server display string when a currency is present");
+console.log("ui-pr1 PR10 checks passed");

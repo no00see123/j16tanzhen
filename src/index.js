@@ -12,6 +12,7 @@ import {
   presentInterconnect,
   probeInterconnectPayload,
   purityDue,
+  recentWeekKeys,
   weekKey,
 } from "./logic.js";
 
@@ -23,12 +24,15 @@ const OFFLINE_AFTER_MS = 15 * 60 * 1000;
 const FUTURE_SKEW_MS = 2 * 60 * 1000;
 const COOKIE = "j16_panel";
 const MIN_SECRET_LENGTH = 16;
+// Fixed synthetic key for the /api/panel server cache: every viewer sees
+// the same panel, so one cached copy serves all tabs.
+const PANEL_CACHE_URL = "https://j16tanzhen.local/api/panel";
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/api/")) {
-      return handleApi(request, env, url);
+      return handleApi(request, env, url, ctx);
     }
     return env.ASSETS.fetch(request);
   },
@@ -38,12 +42,12 @@ export default {
   },
 };
 
-async function handleApi(request, env, url) {
+async function handleApi(request, env, url, ctx) {
   try {
     const route = `${request.method} ${url.pathname}`;
     if (route === "POST /api/session") return login(request, env);
     if (route === "POST /api/logout") return logout(request);
-    if (route === "GET /api/panel") return panel(request, env);
+    if (route === "GET /api/panel") return panel(request, env, ctx);
     if (route === "POST /api/admin/machines") return createMachine(request, env);
     if (route === "PUT /api/admin/machines/order") return reorderMachines(request, env);
     if (route === "PUT /api/admin/targets") return replaceTargets(request, env);
@@ -80,9 +84,19 @@ function logout(request) {
   return json({ ok: true }, 200, { "set-cookie": clearCookie(request) });
 }
 
-async function panel(request, env) {
+async function panel(request, env, ctx) {
   const auth = await requirePanel(request, env);
   if (auth) return auth;
+  // Panel read quota: one open tab used to poll every 60s and scan the
+  // whole 24h + 180d on every load (~8M rows/day vs the 5M/day D1 free
+  // read limit). Cached loads share one 60s server-side copy; only an
+  // explicit refresh (?fresh=1) re-queries. Never cache an error: auth
+  // already ran above, and only a 200 response is stored below.
+  const fresh = new URL(request.url).searchParams.get("fresh") === "1";
+  if (!fresh && typeof caches !== "undefined") {
+    const hit = await caches.default.match(PANEL_CACHE_URL).catch(() => null);
+    if (hit) return hit;
+  }
   const now = new Date();
   const from = new Date(now.getTime() - RETENTION_MS);
   const machineRows = await env.DB.prepare(
@@ -91,7 +105,7 @@ async function panel(request, env) {
             m.purity_fraud_score, m.purity_is_residential, m.purity_is_broadcast,
             m.purity_ip, m.purity_asn, m.purity_as_organization, m.purity_reported_at,
             m.plan_name, m.cpu_label, m.memory_label, m.traffic_label, m.expires_on,
-            m.fee_cents, m.fee_period, m.sort_order,
+            m.fee_cents, m.fee_period, m.fee_currency, m.sort_order,
             t.token_plain AS ingest_token
      FROM machines m
      LEFT JOIN ingest_tokens t ON t.machine_id = m.id
@@ -136,10 +150,10 @@ async function panel(request, env) {
     env.DB.prepare(
       `SELECT machine_id, region, daypart, week_key, sampled_at, avg_ms
        FROM interconnect_samples
-       WHERE sampled_at >= ?
+       WHERE week_key IN (?, ?)
        ORDER BY sampled_at DESC`,
     )
-      .bind(new Date(now.getTime() - INTERCONNECT_RETENTION_MS).toISOString())
+      .bind(...recentWeekKeys(now))
       .all(),
   ]);
 
@@ -256,14 +270,22 @@ async function panel(request, env) {
     .sort((a, b) => order.get(a.isp) - order.get(b.isp))
     .map((target) => ({ ...target, port: target.port ?? 80 }));
 
-  return json({
+  const payload = {
     now: now.toISOString(),
     from: from.toISOString(),
     bucket_seconds: BUCKET_MS / 1000,
     offline_after_seconds: OFFLINE_AFTER_MS / 1000,
     targets,
     machines,
-  });
+  };
+  const response = json(payload);
+  if (!fresh && ctx && typeof caches !== "undefined") {
+    // The live response keeps no-store; the stored copy is a separate
+    // Response with a cacheable header, so caches.default.put accepts it.
+    const toCache = json(payload, 200, { "cache-control": "public, max-age=60" });
+    ctx.waitUntil(caches.default.put(PANEL_CACHE_URL, toCache));
+  }
+  return response;
 }
 
 async function createMachine(request, env) {
@@ -294,8 +316,8 @@ async function createMachine(request, env) {
       `INSERT INTO machines (
          id, name, created_at, last_seen_at, public_ipv4, check_port, role,
          plan_name, cpu_label, memory_label, traffic_label, expires_on, fee_cents, fee_period,
-         sort_order
-       ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         fee_currency, sort_order
+       ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
       id,
       name,
@@ -310,6 +332,7 @@ async function createMachine(request, env) {
       fields.expires_on,
       fields.fee_cents,
       fields.fee_period,
+      fields.fee_currency,
       sortOrder,
     ),
     env.DB.prepare(
@@ -352,7 +375,7 @@ async function updateInventory(request, env, id) {
   await env.DB.prepare(
     `UPDATE machines SET
        plan_name = ?, cpu_label = ?, memory_label = ?, traffic_label = ?,
-       expires_on = ?, fee_cents = ?, fee_period = ?
+       expires_on = ?, fee_cents = ?, fee_period = ?, fee_currency = ?
      WHERE id = ?`,
   )
     .bind(
@@ -363,6 +386,7 @@ async function updateInventory(request, env, id) {
       fields.expires_on,
       fields.fee_cents,
       fields.fee_period,
+      fields.fee_currency,
       id,
     )
     .run();

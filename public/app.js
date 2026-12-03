@@ -31,12 +31,12 @@ let deletedBannerTimer = 0;
 let openInventory = new Set();
 // One-shot inline feedback for the inventory form, shown in the card
 // where the user clicked 保存套餐 (consumed on the next render, so a
-// later 60s poll does not keep showing a stale "已保存").
+// later 5-minute poll does not keep showing a stale "已保存").
 let inventoryMsg = {};
 let adminOpen = false;
 // Machine order (PR6): the last panel payload, so a drag / ↑ ↓ can
 // reorder locally and re-render without a fetch; the id being dragged,
-// so the 60s refresh never resets a drag in progress; and a one-shot
+// so the 5-minute refresh never resets a drag in progress; and a one-shot
 // sort status shown next to the cards.
 let lastPanelData = null;
 let draggingId = null;
@@ -72,7 +72,7 @@ document.addEventListener("click", (event) => {
   } else if (button.dataset.moveDown) {
     moveMachine(button.dataset.moveDown, 1);
   } else if (button.id === "refresh") {
-    refresh();
+    refresh(true);
   } else if (button.id === "logout") {
     logout();
   } else if (button.dataset.delete) {
@@ -132,7 +132,7 @@ document.addEventListener("drop", (event) => {
 });
 
 // Keep adminOpen in sync when the user opens/closes the admin <details>
-// directly, so a 60s refresh does not reopen a panel they just closed.
+// directly, so a 5-minute refresh does not reopen a panel they just closed.
 document.addEventListener("toggle", (event) => {
   if (event.target && event.target.classList && event.target.classList.contains("admin")) {
     adminOpen = event.target.open;
@@ -178,7 +178,7 @@ document.addEventListener("submit", (event) => {
 
 refresh();
 
-async function refresh() {
+async function refresh(fresh) {
   if (draggingId) return;
   if (!skipCapture) {
     captureDraft();
@@ -186,7 +186,10 @@ async function refresh() {
     openInvMore = new Set([...document.querySelectorAll(".inv-more[open]")].map((el) => el.dataset.machine));
   }
   skipCapture = false;
-  const result = await api("/api/panel");
+  // Data only changes every 5 minutes (the server buckets are 5-minute),
+  // so the auto poll runs at 5 minutes and shares the server's 60s cache.
+  // Only an explicit refresh or a refresh after a mutation bypasses it.
+  const result = await api(fresh ? "/api/panel?fresh=1" : "/api/panel");
   if (result.response.status === 401 || result.response.status === 503) {
     stopPolling();
     openInstallFor = null;
@@ -201,7 +204,7 @@ async function refresh() {
   if (!timer) timer = setInterval(() => {
     if (adminBusy()) return;
     refresh();
-  }, 60000);
+  }, 300000);
 }
 
 async function login(secret) {
@@ -245,14 +248,14 @@ async function addMachine(form) {
   if (!result.response.ok) {
     formError = errorText(result.data.error);
     captureDraft();
-    refresh();
+    refresh(true);
     return;
   }
   openInstallFor = result.data.id;
   if (draft) draft.machine = blankMachineDraft();
   formError = "";
   skipCapture = true;
-  refresh();
+  refresh(true);
 }
 
 async function saveTargets(form) {
@@ -283,7 +286,7 @@ async function saveTargets(form) {
   formError = "";
   draft = null;
   skipCapture = true;
-  refresh();
+  refresh(true);
 }
 
 // PR9: the confirm dialog states what is deleted, that it cannot be
@@ -298,7 +301,7 @@ async function removeMachine(id, name) {
     deletedBanner = name;
   }
   skipCapture = true;
-  refresh();
+  refresh(true);
 }
 
 function deletedBannerHtml() {
@@ -348,13 +351,13 @@ async function rotateToken(id) {
   if (!result.response.ok) {
     formError = errorText(result.data.error);
     skipCapture = true;
-    refresh();
+    refresh(true);
     return;
   }
   openInstallFor = id;
   formError = "";
   skipCapture = true;
-  refresh();
+  refresh(true);
 }
 
 function installCommand(token) {
@@ -427,13 +430,13 @@ async function saveOrder(ids) {
     sortMsg = `排序没保存：${errorText(result.data.error)}`;
     sortMsgError = true;
     skipCapture = true;
-    refresh();
+    refresh(true);
     return;
   }
   sortMsg = "已保存排序";
   sortMsgError = false;
   skipCapture = true;
-  refresh();
+  refresh(true);
 }
 
 function captureDraft() {
@@ -672,6 +675,7 @@ function blankMachineDraft() {
     expires_on: "",
     fee_amount: "",
     fee_period: "",
+    fee_currency: "",
   };
 }
 
@@ -711,6 +715,14 @@ function inventoryPayload(source) {
       return norm == null ? raw : norm;
     })(),
     fee_period: read("fee_period"),
+    // Currency is all-or-nothing with the fee on the server: no fee,
+    // no currency. The select always has a value (default USD), so only
+    // send it when the fee box is not empty.
+    fee_currency: (() => {
+      const raw = read("fee_amount");
+      if (raw == null || String(raw).trim() === "") return "";
+      return read("fee_currency");
+    })(),
   };
 }
 
@@ -718,6 +730,7 @@ function inventoryFields(values, prefix) {
   const data = values || {};
   const id = (name) => `${prefix}-${name}`;
   const period = data.fee_period || "";
+  const currency = data.fee_currency || "USD";
   return `
     <div class="grid-3 inventory-fields">
       <div>
@@ -743,7 +756,13 @@ function inventoryFields(values, prefix) {
       <div>
         <label for="${id("fee")}">费用（只填数字，如 7.99）</label>
         <input id="${id("fee")}" name="fee_amount" inputmode="decimal" placeholder="7.99" value="${esc(data.fee_amount ?? "")}" />
-        <p class="hint">只填数字；“刀 / 元 / $、/月”会自动去掉，按下面选的计费周期算。</p>
+        <p class="hint">只填数字；符号和单位会自动去掉，币种和计费周期按下面选的算。</p>
+        <label for="${id("currency")}">币种</label>
+        <select id="${id("currency")}" name="fee_currency">
+          <option value="USD" ${currency === "USD" ? "selected" : ""}>美元 $</option>
+          <option value="CNY" ${currency === "CNY" ? "selected" : ""}>人民币 ¥</option>
+          <option value="CAD" ${currency === "CAD" ? "selected" : ""}>加拿大元 C$</option>
+        </select>
         <label for="${id("period")}">计费周期</label>
         <select id="${id("period")}" name="fee_period">
           <option value="" ${period === "" ? "selected" : ""}>未填</option>
@@ -787,6 +806,7 @@ function inventoryHtml(machine) {
     expires_on: saved.expires_on || "",
     fee_amount: saved.fee_amount == null ? "" : String(saved.fee_amount),
     fee_period: saved.fee_period || "",
+    fee_currency: saved.fee_currency || "",
   };
   const lines = Array.isArray(saved.lines) ? saved.lines : [];
   const open = openInventory.has(machine.id);
@@ -811,9 +831,18 @@ function inventoryHtml(machine) {
     }
     const expDate = saved.expires_on ? `<span class="inv-exp-date">到期 ${esc(saved.expires_on)}</span>` : "";
     // Price is row 2, 15px, next to the plan name — not a second big number.
+    // With a currency, the server's display strings carry the symbol
+    // ("$7.99/月", "¥10/月"); NULL currency falls back to the old
+    // rendering with no symbol, exactly as before.
     let fee = "";
     if (saved.fee_amount != null && saved.fee_period) {
-      if (saved.fee_period === "year" && saved.monthly_equivalent != null) {
+      if (saved.fee_currency && saved.fee_display) {
+        if (saved.fee_period === "year" && saved.monthly_display != null) {
+          fee = `<span class="inv-price"><span class="inv-price-num">${esc(saved.monthly_display)}</span><span class="inv-price-note">年付 ${esc(saved.fee_display)}</span></span>`;
+        } else {
+          fee = `<span class="inv-price"><span class="inv-price-num">${esc(saved.fee_display)}</span><span class="inv-price-note">每月付</span></span>`;
+        }
+      } else if (saved.fee_period === "year" && saved.monthly_equivalent != null) {
         fee = `<span class="inv-price"><span class="inv-price-num">${esc(fmtFee(saved.monthly_equivalent))}</span><span class="inv-price-unit">/月</span><span class="inv-price-note">年付 ${esc(fmtFee(saved.fee_amount))}</span></span>`;
       } else {
         fee = `<span class="inv-price"><span class="inv-price-num">${esc(fmtFee(saved.fee_amount))}</span><span class="inv-price-unit">/月</span><span class="inv-price-note">每月付</span></span>`;
@@ -900,7 +929,7 @@ async function saveInventory(form) {
     };
     openInventory.add(id);
     captureDraft();
-    refresh();
+    refresh(true);
     return;
   }
   inventoryMsg[id] = { kind: "ok", text: "已保存" };
@@ -908,7 +937,7 @@ async function saveInventory(form) {
   openInventory.delete(id);
   formError = "";
   skipCapture = true;
-  refresh();
+  refresh(true);
 }
 
 function interconnectSummary(machine) {
@@ -1420,7 +1449,7 @@ async function toggleProbe(id, paused) {
   });
   if (!result.response.ok) formError = errorText(result.data.error);
   skipCapture = true;
-  refresh();
+  refresh(true);
 }
 
 function statusText(machine) {
