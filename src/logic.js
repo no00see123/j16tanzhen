@@ -164,6 +164,17 @@ export function weekKey(date) {
   return `${isoYear}-W${String(week).padStart(2, "0")}`;
 }
 
+// Panel reads: the panel only keeps the latest interconnect row per
+// (region, daypart), so it only ever needs this week and the one before
+// it — a new week starts empty until its first windows fill, and the
+// previous week covers that gap. The 180-day scan it replaced read
+// ~3,600 rows per panel load for the same 140 rows.
+export function recentWeekKeys(now) {
+  const current = weekKey(now);
+  const previous = weekKey(new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000));
+  return [current, previous];
+}
+
 export function probeInterconnectPayload(role, targetRows, filledRows) {
   if (!showsInterconnect(role)) return { enabled: false, regions: [], filled: [] };
   const byId = new Map((targetRows || []).map((row) => [row.id, row]));
@@ -304,10 +315,13 @@ export function parseInventory(value) {
   const expires = parseExpiresOn(source.expires_on);
   const fee = parseFeeAmount(source.fee_amount);
   const period = parseFeePeriod(source.fee_period);
-  if (plan.error || cpu.error || memory.error || traffic.error || expires.error || fee.error || period.error) {
+  const currency = parseFeeCurrency(source.fee_currency);
+  if (plan.error || cpu.error || memory.error || traffic.error || expires.error || fee.error || period.error || currency.error) {
     return { error: "invalid_inventory" };
   }
-  if ((fee.cents == null) !== (period.period == null)) return { error: "invalid_inventory" };
+  // Fee, period and currency are all-or-nothing: a fee needs a period
+  // and a currency, and a currency with no fee is equally invalid.
+  if ((fee.cents == null) !== (period.period == null) || (fee.cents == null) !== (currency.currency == null)) return { error: "invalid_inventory" };
   return {
     inventory: {
       plan_name: plan.text,
@@ -317,6 +331,7 @@ export function parseInventory(value) {
       expires_on: expires.date,
       fee_cents: fee.cents,
       fee_period: period.period,
+      fee_currency: currency.currency,
     },
   };
 }
@@ -324,6 +339,8 @@ export function parseInventory(value) {
 export function inventoryView(row, now = new Date()) {
   const feeAmount = row?.fee_cents == null ? null : row.fee_cents / 100;
   const monthly = monthlyEquivalent(row?.fee_cents, row?.fee_period);
+  const currency = row?.fee_currency || null;
+  const symbol = feeCurrencySymbol(currency);
   const view = {
     plan_name: row?.plan_name || null,
     cpu: row?.cpu_label || row?.cpu || null,
@@ -332,6 +349,12 @@ export function inventoryView(row, now = new Date()) {
     expires_on: row?.expires_on || null,
     fee_amount: feeAmount,
     fee_period: row?.fee_period || null,
+    fee_currency: currency,
+    // Display strings carry the symbol (e.g. "$7.99/月", "¥10/月" for a
+    // yearly fee's monthly equivalent). NULL currency means exactly the
+    // old rendering: no symbol, same numbers as before.
+    fee_display: feeAmount == null || !row?.fee_period ? null : `${symbol}${formatAmount(feeAmount)}${row.fee_period === "year" ? "/年" : "/月"}`,
+    monthly_display: row?.fee_period === "year" && monthly != null ? `${symbol}${formatAmount(monthly)}/月` : null,
     monthly_equivalent: monthly,
     expiry_mark: expiryMark(row?.expires_on, now),
   };
@@ -360,9 +383,12 @@ export function inventoryLines(view) {
   if (view.memory) lines.push(`内存 ${view.memory}`);
   if (view.traffic) lines.push(`流量 ${view.traffic}`);
   if (view.fee_amount != null && view.fee_period) {
+    // Symbol is "" for NULL currency, so old rows render exactly as
+    // before; a currency adds its symbol in front of both amounts.
+    const symbol = feeCurrencySymbol(view.fee_currency);
     const amount = formatAmount(view.fee_amount);
-    if (view.fee_period === "year") lines.push(`费用 ${amount}/年（合每月 ${formatAmount(view.monthly_equivalent)}）`);
-    else lines.push(`费用 ${amount}/月`);
+    if (view.fee_period === "year") lines.push(`费用 ${symbol}${amount}/年（合每月 ${symbol}${formatAmount(view.monthly_equivalent)}）`);
+    else lines.push(`费用 ${symbol}${amount}/月`);
   }
   if (view.expires_on) {
     if (view.expiry_mark === "expired") lines.push(`已于 ${view.expires_on} 到期`);
@@ -439,6 +465,24 @@ function parseFeePeriod(value) {
   if (value == null || value === "") return { period: null };
   if (value === "month" || value === "year") return { period: value };
   return { error: true };
+}
+
+// Fee currency: exactly USD (美元 $), CNY (人民币 ¥) or CAD (加拿大元
+// C$) when a fee is present, absent otherwise. The amount box keeps
+// accepting "7.99刀" — the select wins, the typed symbol is stripped.
+export const FEE_CURRENCIES = ["USD", "CNY", "CAD"];
+
+export function feeCurrencySymbol(currency) {
+  if (currency === "USD") return "$";
+  if (currency === "CNY") return "¥";
+  if (currency === "CAD") return "C$";
+  return "";
+}
+
+function parseFeeCurrency(value) {
+  if (value == null || value === "") return { currency: null };
+  if (typeof value !== "string" || !FEE_CURRENCIES.includes(value)) return { error: true };
+  return { currency: value };
 }
 
 function dateUtc(iso) {

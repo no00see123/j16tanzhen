@@ -1,0 +1,16 @@
+-- 0008: fee currency for machine inventory (PR10 / PR #22).
+--
+-- IMPORTANT: merging this PR does NOT apply the migration to production
+-- D1. Cloudflare Workers Builds redeploys the Worker but never runs D1
+-- migrations. Apply it separately, once, after merging:
+--   wrangler d1 migrations apply j16tanzhen --remote
+-- Until it is applied, the panel query selects m.fee_currency and
+-- inventory saves write fee_currency, so both fail with database_error:
+-- the panel shows "暂时无法读取数据" and inventory saves fail. Apply the
+-- migration before relying on the panel after merging.
+--
+-- Nullable, no default: existing rows keep NULL and display exactly as
+-- before, with no currency symbol. New saves always carry a currency
+-- when a fee is present — fee, period and currency are all-or-nothing
+-- (see parseInventory in src/logic.js).
+ALTER TABLE machines ADD COLUMN fee_currency TEXT;

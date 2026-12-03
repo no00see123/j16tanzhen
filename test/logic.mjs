@@ -10,6 +10,7 @@ import {
   daypartAt,
   eveningHint,
   expiryMark,
+  feeCurrencySymbol,
   inDaypart,
   inventoryLines,
   inventoryView,
@@ -26,6 +27,7 @@ import {
   presentInterconnect,
   probeInterconnectPayload,
   purityDue,
+  recentWeekKeys,
   weekKey,
 } from "../src/logic.js";
 
@@ -60,6 +62,24 @@ for (const [raw, daypart, week] of windows) {
   const date = new Date(raw);
   assert(daypartAt(date) === daypart, `${raw} daypart ${daypartAt(date)} expected ${daypart}`);
   assert(weekKey(date) === week, `${raw} week ${weekKey(date)} expected ${week}`);
+}
+
+// Panel interconnect query only needs this week and the one before it:
+// the panel keeps the latest row per (region, daypart), so older weeks
+// are never read. Includes New Year boundaries, where the ISO week year
+// differs from the calendar year.
+const recentWeeks = [
+  ["2026-11-29T12:00:00Z", "2026-W48", "2026-W47"],
+  ["2026-11-30T00:30:00+08:00", "2026-W49", "2026-W48"],
+  ["2027-01-01T02:00:00+08:00", "2026-W53", "2026-W52"],
+  ["2026-01-01T02:00:00+08:00", "2026-W01", "2025-W52"],
+  ["2025-12-29T02:00:00+08:00", "2026-W01", "2025-W52"],
+];
+for (const [raw, current, previous] of recentWeeks) {
+  const keys = recentWeekKeys(new Date(raw));
+  assert(keys.length === 2, `${raw} recentWeekKeys length ${keys.length}`);
+  assert(keys[0] === current, `${raw} current ${keys[0]} expected ${current}`);
+  assert(keys[1] === previous, `${raw} previous ${keys[1]} expected ${previous}`);
 }
 
 assert(inDaypart(new Date("2026-11-29T15:04:00Z"), "evening", 5 * 60 * 1000), "grace includes 23:04");
@@ -231,13 +251,47 @@ assert(normalizeFeeAmount("7.99") === "7.99", "plain 7.99 is unchanged");
 assert(normalizeFeeAmount("") === "", "empty fee stays empty");
 assert(normalizeFeeAmount("abc") == null, "abc is not a fee");
 assert(normalizeFeeAmount("7.999") == null, "3 decimals are still rejected");
-const feeWithSuffix = parseInventory({ fee_amount: "7.99刀/月", fee_period: "month" });
+const feeWithSuffix = parseInventory({ fee_amount: "7.99刀/月", fee_period: "month", fee_currency: "USD" });
 assert(feeWithSuffix.inventory.fee_cents === 799, `7.99刀/月 must save as 799 cents, got ${feeWithSuffix.inventory?.fee_cents}`);
 assert(feeWithSuffix.inventory.fee_period === "month", "period comes from the select, not the suffix");
-const feeDollarYear = parseInventory({ fee_amount: "$7.99", fee_period: "year" });
+const feeDollarYear = parseInventory({ fee_amount: "$7.99", fee_period: "year", fee_currency: "USD" });
 assert(feeDollarYear.inventory.fee_cents === 799, "$7.99 must save as 799 cents");
 assert(parseInventory({ fee_amount: "abc", fee_period: "month" }).error === "invalid_inventory", "abc is still rejected");
 assert(parseInventory({ fee_amount: "7.999", fee_period: "month" }).error === "invalid_inventory", "7.999 is still rejected");
+
+// PR10 (PR #22): fee currency — USD / CNY / CAD, all-or-nothing with
+// fee and period. Display strings carry the symbol; NULL currency keeps
+// exactly the old rendering, with no symbol.
+assert(feeCurrencySymbol("USD") === "$", "USD is $");
+assert(feeCurrencySymbol("CNY") === "¥", "CNY is ¥");
+assert(feeCurrencySymbol("CAD") === "C$", "CAD is C$");
+assert(feeCurrencySymbol(null) === "", "no currency means no symbol");
+assert(feeCurrencySymbol("") === "", "empty currency means no symbol");
+const usdFee = parseInventory({ fee_amount: "7.99", fee_period: "month", fee_currency: "USD" });
+assert(usdFee.inventory.fee_currency === "USD", "USD saves");
+assert(usdFee.inventory.fee_cents === 799, "USD fee still saves as cents");
+assert(parseInventory({ fee_amount: "7.99", fee_period: "month", fee_currency: "EUR" }).error === "invalid_inventory", "EUR is rejected");
+assert(parseInventory({ fee_amount: "7.99", fee_period: "month", fee_currency: "usd" }).error === "invalid_inventory", "lowercase usd is rejected");
+assert(parseInventory({ fee_amount: "7.99", fee_period: "month" }).error === "invalid_inventory", "fee without currency is rejected");
+assert(parseInventory({ fee_period: "month", fee_currency: "USD" }).error === "invalid_inventory", "currency without fee is rejected");
+assert(parseInventory({ fee_amount: "7.99", fee_currency: "USD" }).error === "invalid_inventory", "fee + currency without period is rejected");
+assert(parseInventory({ fee_currency: "USD" }).error === "invalid_inventory", "currency alone is rejected");
+assert(parseInventory({}).error == null, "no fee at all still saves");
+const cnyYear = inventoryView({ fee_cents: 12000, fee_period: "year", fee_currency: "CNY" }, today);
+assert(cnyYear.fee_display === "¥120/年", `CNY yearly display ${cnyYear.fee_display}`);
+assert(cnyYear.monthly_display === "¥10/月", `CNY monthly display ${cnyYear.monthly_display}`);
+assert(cnyYear.lines.join(" ").includes("费用 ¥120/年（合每月 ¥10）"), cnyYear.lines.join(" "));
+const cadMonth = inventoryView({ fee_cents: 799, fee_period: "month", fee_currency: "CAD" }, today);
+assert(cadMonth.fee_display === "C$7.99/月", `CAD monthly display ${cadMonth.fee_display}`);
+assert(cadMonth.monthly_display == null, "monthly plans have no monthly-equivalent display");
+assert(cadMonth.lines.join(" ").includes("费用 C$7.99/月"), cadMonth.lines.join(" "));
+const usdMonth = inventoryView({ fee_cents: 799, fee_period: "month", fee_currency: "USD" }, today);
+assert(usdMonth.fee_display === "$7.99/月", `USD monthly display ${usdMonth.fee_display}`);
+assert(usdMonth.lines.join(" ").includes("费用 $7.99/月"), usdMonth.lines.join(" "));
+// No currency: exactly the old rendering, no symbol.
+assert(yearly.fee_display === "120/年", `NULL currency yearly display ${yearly.fee_display}`);
+assert(yearly.monthly_display === "10/月", `NULL currency monthly display ${yearly.monthly_display}`);
+assert(monthly.fee_display === "16.5/月", `NULL currency monthly display ${monthly.fee_display}`);
 
 // PR6: machine order must be exactly the panel's ids, each once.
 const orderIds = ["a", "b", "c"];
@@ -265,9 +319,11 @@ const saved = parseInventory({
   expires_on: "2027-01-01",
   fee_amount: "120",
   fee_period: "year",
+  fee_currency: "USD",
 });
 assert(saved.inventory.fee_cents === 12000, `cents ${saved.inventory.fee_cents}`);
 assert(saved.inventory.fee_period === "year", "year period");
+assert(saved.inventory.fee_currency === "USD", "currency saves");
 
 const migration = fs.readFileSync(new URL("../migrations/0006_inventory_and_interconnect.sql", import.meta.url), "utf8");
 for (const column of ["plan_name", "cpu_label", "memory_label", "traffic_label", "expires_on", "fee_cents", "fee_period"]) {
@@ -308,6 +364,12 @@ assert(worker.includes("measuresLatency"), "panel/config must gate latency on ro
 assert(!worker.includes('(machine?.role || "direct") === "direct"'), "the direct-only interconnect gate must be gone");
 assert(worker.includes("directIds"), "panel must skip measurements for landing/relay");
 assert(worker.includes("measurementSchedule"), "panel must return the per-machine schedule");
+// PR10 (PR #22): panel read quota — interconnect only needs this week
+// and last week, and panel loads share one 60s server cache.
+assert(worker.includes("week_key IN (?, ?)"), "panel interconnect query must only take this week and last week, not 180 days");
+assert(worker.includes("recentWeekKeys"), "panel must use recentWeekKeys for the interconnect window");
+assert(worker.includes("caches.default"), "panel must share one 60s server cache across tabs");
+assert(worker.includes("fresh=1"), "a fresh refresh must bypass the cache with ?fresh=1");
 assert(!/PANEL_SECRET\s*[:=]\s*["']/.test(worker), "worker must not assign a secret");
 
 console.log("logic tests passed");
