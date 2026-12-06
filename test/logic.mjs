@@ -367,6 +367,7 @@ assert(!/DELETE\s+FROM\s+machines/i.test(migration7), "0007 must not wipe machin
 assert(/does NOT apply/i.test(migration7) || /wrangler d1 migrations apply/i.test(migration7), "0007 must warn that merging does not apply it to production D1");
 
 const worker = fs.readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
+const app = fs.readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
 assert(worker.includes("updateInventory"), "edit route");
 assert(worker.includes('request.method === "PUT" && machinePath'), "PUT machine route");
 assert(worker.includes("interconnect_samples"), "ingest stores interconnect");
@@ -408,5 +409,14 @@ assert(migration11.includes("started_at"), "health_events must keep the start ti
 // D1 foreign key (enforced by default) blocks deleting any machine
 // that ever had an abnormal event.
 assert(worker.includes("DELETE FROM health_events WHERE machine_id = ?"), "deleteMachine must delete the machine's health_events");
+// Fix (2026-12-07): a fresh read (?fresh=1) does not rewrite the 60s
+// panel cache, so without invalidation a non-fresh read within 60s
+// serves the stale payload and a deleted machine pops back up.
+assert(worker.includes("caches.default.delete(PANEL_CACHE_URL)"), "mutations must invalidate the panel cache");
+assert(worker.includes("await invalidatePanelCache();"), "deleteMachine and createMachine must invalidate the panel cache");
+// Danger zone folds by default (2026-12-07): a details element, closed
+// unless the user opened it (openDanger is captured across refreshes).
+assert(app.includes('details class="danger-zone"'), "the danger zone must be a foldable details element");
+assert(app.includes("openDanger"), "the danger zone open state must survive a refresh");
 
 console.log("logic tests passed");

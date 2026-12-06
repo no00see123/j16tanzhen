@@ -409,7 +409,11 @@ button.scale-toggle[aria-pressed="true"] { background: var(--accent-bg); color: 
    the red box, in the card footer. */
 .card-foot { margin-top: 12px; border-top: 1px solid var(--line-faint); padding-top: 12px; }
 .danger-zone { border: 1px solid var(--danger-border); border-radius: var(--radius-lg); padding: 12px; background: var(--danger-bg); }
-.danger-zone h3 { margin: 0 0 4px; font-size: 15px; font-weight: 700; color: var(--bad); }
+.danger-zone summary { margin: 0 0 4px; font-size: 15px; font-weight: 700; color: var(--bad); cursor: pointer; width: fit-content; list-style: none; }
+.danger-zone summary::-webkit-details-marker { display: none; }
+/* Folded danger zone: one line only, no extra bottom space. */
+.danger-zone:not([open]) { padding: 8px 12px; }
+.danger-zone:not([open]) summary { margin: 0; }
 .danger-steps { display: flex; flex-direction: column; gap: 8px; margin: 8px 0 0; }
 .danger-step { display: flex; align-items: center; gap: 12px; min-height: 44px; }
 .step-num { font-size: 15px; font-weight: 700; color: var(--text-2); flex: none; }

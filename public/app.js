@@ -25,6 +25,7 @@ let openInstalls = new Set();
 let openInstallFor = null;
 let openStops = new Set();
 let openInvMore = new Set();
+let openDanger = new Set();
 let stopDone = new Set();
 let deletedBanner = null;
 let deletedBannerTimer = 0;
@@ -218,6 +219,7 @@ async function refresh(fresh) {
     captureDraft();
     openInstalls = new Set([...document.querySelectorAll(".install-box[open]")].map((el) => el.dataset.machine));
     openInvMore = new Set([...document.querySelectorAll(".inv-more[open]")].map((el) => el.dataset.machine));
+    openDanger = new Set([...document.querySelectorAll(".danger-zone[open]")].map((el) => el.dataset.machine));
   }
   skipCapture = false;
   // Data only changes every 5 minutes (the server buckets are 5-minute),
@@ -1101,10 +1103,13 @@ function machineCard(machine, index = 0, total = 1, targets = []) {
   // grey and disabled until the probe is paused; pausing re-enables it
   // and resuming re-disables it. The stop-probe command folds, but its
   // copy button stays visible while folded.
+  // The danger zone folds by default (2026-12-07): it does not need to
+  // stay open. The pause state stays visible in the card header, so
+  // folding it hides nothing the user needs at a glance.
   const footer = `
       <footer class="card-foot">
-      <div class="danger-zone">
-        <h3>⚠ 删除这台机器（危险操作）</h3>
+      <details class="danger-zone" data-machine="${esc(machine.id)}" ${openDanger.has(machine.id) ? "open" : ""}>
+        <summary>⚠ 删除这台机器（危险操作）</summary>
         <div class="danger-steps">
           <div class="danger-step"><span class="step-num">①</span><span class="step-text">先点「暂停探测」，让这台机器停止上报数据。${paused ? ` <span class="step-done">已暂停 ✓</span>` : ""}</span><button type="button" data-pause="${esc(machine.id)}" data-paused="${paused ? "1" : "0"}">${paused ? "恢复探测" : "暂停探测"}</button></div>
           <div class="danger-step"><span class="step-num">②</span><span class="step-text">再点「删除机器」，把这台机器从面板上移除。${paused ? "" : ` <span class="step-hint">请先暂停探测</span>`}</span><button type="button" data-delete="${esc(machine.id)}" data-name="${esc(machine.name)}" ${paused ? "" : "disabled"}>删除机器</button></div>
@@ -1122,7 +1127,7 @@ function machineCard(machine, index = 0, total = 1, targets = []) {
             <div class="actions"><button type="button" data-stop-done="${esc(machine.id)}">${stopDoneHere ? "已完成 ✓ 探针已停" : "我已在机器上跑完"}</button></div>
           </div>
         </div>
-      </div>
+      </details>
       ${installHtml(machine)}
       <p class="footer-meta">${footerMeta}</p>
       </footer>`;
