@@ -1053,6 +1053,13 @@ function machineCard(machine, index = 0, total = 1, targets = []) {
   const health = showsHealth(role) ? healthHtml(machine) : "";
   const route = showsRoute(role) ? routeHtml(machine) : "";
   const interconnect = showsInterconnect(role) ? interconnectHtml(machine) : "";
+  // Compact (2026-12-07): on a direct machine the latency chart and the
+  // purity module sit side by side in one row instead of stacking, which
+  // is what pushed a card to two screens. Only when both exist; a
+  // landing machine keeps purity full width and a relay keeps neither.
+  const mid = latency && purity
+    ? `<div class="card-mid">${latency}${purity}</div>`
+    : `${latency}${purity}`;
   // PR8 module 5: interconnect + route are one panel with one heading.
   // Bars, daypart dots, evening badge, verdict + exception chips and the
   // collapsed 12-row table are all unchanged inside it.
@@ -1138,7 +1145,7 @@ function machineCard(machine, index = 0, total = 1, targets = []) {
   // -> health (direct only; status chip + 4 numbers, 24 h abnormals)
   // -> interconnect + route (one panel) -> delete/pause danger zone.
   // Latency numbers and chart styling are untouched.
-  return `<article class="card${collapsedIds.has(machine.id) ? " collapsed" : ""}" data-machine-id="${esc(machine.id)}">${head}${inventory}${latency}${purity}${health}${netRoute}${footer}</article>`;
+  return `<article class="card${collapsedIds.has(machine.id) ? " collapsed" : ""}" data-machine-id="${esc(machine.id)}">${head}${inventory}${mid}${health}${netRoute}${footer}</article>`;
 }
 
 function showsHealth(role) {
@@ -1357,8 +1364,9 @@ function purityBandColor(score) {
   return "var(--bad)";
 }
 
-// PR9: purity is the card's focus module — a 144px dial (the 48px one
-// was a decoration), a 36px score, a 20px verdict word, and a right
+// PR9: purity is the card's focus module — a 104px dial (the 48px one
+// was a decoration, and the 144px one was shrunk in the 2026-12-07
+// compact pass), a 28px score, a 17px verdict word, and a right
 // column with IP / ASN / location, tag chips (capped at 6, +N) and three
 // small indicators. The whole module jumps to IPpure on click.
 // NOTE on DESIGN.md §2.4: its ≥80-green / <50-red thresholds assume a
@@ -1396,7 +1404,7 @@ function purityHtml(machine) {
     <div class="purity-main">
       <div class="purity-left">
         <div class="purity-dial" style="--band:${color}" role="img" aria-label="纯净度分数 ${esc(formatScore(score))}，${esc(band)}">
-          <svg viewBox="0 0 160 160" width="144" height="144" aria-hidden="true">
+          <svg viewBox="0 0 160 160" width="104" height="104" aria-hidden="true">
             <circle cx="80" cy="80" r="62" fill="none" stroke="var(--line)" stroke-width="10" />
             <circle cx="80" cy="80" r="62" fill="none" stroke="${color}" stroke-width="10" stroke-linecap="round"
               stroke-dasharray="${dash} ${circ.toFixed(1)}" transform="rotate(-90 80 80)" />
