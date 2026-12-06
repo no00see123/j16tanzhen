@@ -443,6 +443,7 @@ async function deleteMachine(request, env, id) {
     env.DB.prepare("DELETE FROM measurements WHERE machine_id = ?").bind(id),
     env.DB.prepare("DELETE FROM route_samples WHERE machine_id = ?").bind(id),
     env.DB.prepare("DELETE FROM interconnect_samples WHERE machine_id = ?").bind(id),
+    env.DB.prepare("DELETE FROM health_events WHERE machine_id = ?").bind(id),
     env.DB.prepare("DELETE FROM ingest_tokens WHERE machine_id = ?").bind(id),
     env.DB.prepare("DELETE FROM machines WHERE id = ?").bind(id),
   ]);

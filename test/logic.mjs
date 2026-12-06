@@ -404,5 +404,9 @@ const migration11 = fs.readFileSync(new URL("../migrations/0011_add_health.sql",
 assert(migration11.includes("ALTER TABLE machines ADD COLUMN health_status"), "0011 must add health_status");
 assert(migration11.includes("CREATE TABLE health_events"), "0011 must create health_events");
 assert(migration11.includes("started_at"), "health_events must keep the start time");
+// Fix (2026-12-07): deleteMachine must clean up health_events, or the
+// D1 foreign key (enforced by default) blocks deleting any machine
+// that ever had an abnormal event.
+assert(worker.includes("DELETE FROM health_events WHERE machine_id = ?"), "deleteMachine must delete the machine's health_events");
 
 console.log("logic tests passed");
