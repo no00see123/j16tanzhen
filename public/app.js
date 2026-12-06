@@ -1014,6 +1014,7 @@ function machineCard(machine, index = 0, total = 1, targets = []) {
     </section>`
     : "";
   const purity = showsPurity(role) ? purityHtml(machine) : "";
+  const health = showsHealth(role) ? healthHtml(machine) : "";
   const route = showsRoute(role) ? routeHtml(machine) : "";
   const interconnect = showsInterconnect(role) ? interconnectHtml(machine) : "";
   // PR8 module 5: interconnect + route are one panel with one heading.
@@ -1094,9 +1095,14 @@ function machineCard(machine, index = 0, total = 1, targets = []) {
   // (vendor/role/status + IP) -> machine + package (name + expiry visible,
   // the rest folded) -> latency numbers + chart (direct only; landing
   // and relay have no latency module) -> purity (its own module)
+  // -> health (direct only; status chip + 4 numbers, 24 h abnormals)
   // -> interconnect + route (one panel) -> delete/pause danger zone.
   // Latency numbers and chart styling are untouched.
-  return `<article class="card" data-machine-id="${esc(machine.id)}">${head}${inventory}${latency}${purity}${netRoute}${footer}</article>`;
+  return `<article class="card" data-machine-id="${esc(machine.id)}">${head}${inventory}${latency}${purity}${health}${netRoute}${footer}</article>`;
+}
+
+function showsHealth(role) {
+  return role === "direct";
 }
 
 function showsIp(role) {
@@ -1375,6 +1381,91 @@ function purityHtml(machine) {
         <a class="purity-link" href="https://ippure.com/" target="_blank" rel="noopener noreferrer">在 IPpure 查看完整报告 ↗</a>
       </div>
     </div>
+  </section>`;
+}
+
+// Health (attack detection, 2026-12-07): direct machines only. One
+// line when normal (status chip + 4 small numbers); the chip turns
+// red/yellow/orange when abnormal and the offending number turns red.
+// The 24 h abnormal record is a folded list — no load chart, load is
+// an auxiliary signal, not the star.
+const HEALTH_STATUS_TEXT = {
+  normal: "正常",
+  attack: "疑似被打",
+  congested: "线路拥堵",
+  scanning: "正在被扫",
+};
+const HEALTH_STATUS_KIND = {
+  normal: "ok",
+  attack: "bad",
+  congested: "soon",
+  scanning: "scan",
+};
+
+function formatBps(bps) {
+  if (bps == null) return "—";
+  if (bps >= 1_000_000_000) return `${(bps / 1_000_000_000).toFixed(1)} Gbps`;
+  if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(1)} Mbps`;
+  if (bps >= 1_000) return `${(bps / 1_000).toFixed(0)} Kbps`;
+  return `${bps} bps`;
+}
+
+function healthHtml(machine) {
+  const health = machine.health;
+  if (!health || !health.detail) return "";
+  const detail = health.detail;
+  const status = health.status || "normal";
+  const statusText = HEALTH_STATUS_TEXT[status] || "正常";
+  const kind = HEALTH_STATUS_KIND[status] || "ok";
+  const cpu = detail.peak_cpu;
+  const netPeak = Math.max(detail.peak_net_in_bps || 0, detail.peak_net_out_bps || 0);
+  const conns = detail.peak_tcp_conns;
+  const failed = detail.failed_logins_5min;
+  const num = (label, value, over) =>
+    `<span class="purity-metric"><span class="purity-fact-label">${esc(label)}</span><span class="purity-metric-value${over ? " health-bad" : ""}">${esc(value)}</span></span>`;
+  const numbers = [
+    num("CPU", cpu == null ? "—" : `${Math.round(cpu)}%`, cpu != null && cpu > 90),
+    num("带宽", formatBps(netPeak), netPeak > 100_000_000),
+    num("连接数", conns == null ? "—" : String(conns), conns != null && conns > 1000),
+    num("失败登录", failed == null ? "—" : `${failed} / 5分`, failed != null && failed > 50),
+  ].join("");
+  let summary = "";
+  if (status !== "normal") {
+    const parts = [];
+    if (cpu != null && cpu > 90) parts.push(`CPU 峰值 ${Math.round(cpu)}%`);
+    if (netPeak > 100_000_000) parts.push(`带宽峰值 ${formatBps(netPeak)}`);
+    if (conns != null && conns > 1000) parts.push(`连接数 ${conns}`);
+    if (failed != null && failed > 50) parts.push(`5 分钟失败登录 ${failed} 次`);
+    const started = detail.first_crossing_ts
+      ? localTime(new Date(detail.first_crossing_ts * 1000).toISOString())
+      : null;
+    summary = `<p class="health-summary">${esc(parts.join("，") || statusText)}${started ? ` · 自 ${esc(started)}` : ""}</p>`;
+  }
+  const events = machine.health_events || [];
+  const eventLines = events.map((event) => {
+    const peak = event.peak || {};
+    const peakText = [];
+    if (peak.peak_cpu != null) peakText.push(`CPU ${Math.round(peak.peak_cpu)}%`);
+    const peakNet = Math.max(peak.peak_net_in_bps || 0, peak.peak_net_out_bps || 0);
+    if (peakNet) peakText.push(`带宽 ${formatBps(peakNet)}`);
+    if (peak.peak_tcp_conns != null) peakText.push(`连接 ${peak.peak_tcp_conns}`);
+    if (peak.failed_logins_5min != null) peakText.push(`失败登录 ${peak.failed_logins_5min}`);
+    const dur = event.ended_at
+      ? Math.max(0, Math.round((new Date(event.ended_at).getTime() - new Date(event.started_at).getTime()) / 1000))
+      : null;
+    const durText = dur == null ? "进行中" : dur >= 60 ? `持续 ${Math.round(dur / 60)} 分钟` : `持续 ${dur} 秒`;
+    return `<li>${esc(localTime(event.started_at))} · ${esc(HEALTH_STATUS_TEXT[event.status] || event.status)} · ${esc(peakText.join("，") || "—")} · ${esc(durText)}</li>`;
+  }).join("");
+  const eventsHtml = events.length
+    ? `<details class="health-events"><summary>24 小时异常记录（${events.length}）</summary><ul>${eventLines}</ul></details>`
+    : `<p class="health-events-empty">24 小时内无异常</p>`;
+  return `<section class="health"><h3>机器状态</h3>
+    <div class="health-main">
+      <span class="note ${kind}">${esc(statusText)}</span>
+      <div class="health-nums">${numbers}</div>
+    </div>
+    ${summary}
+    ${eventsHtml}
   </section>`;
 }
 

@@ -21,6 +21,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -40,23 +41,230 @@ DAYPARTS = (
     ("late", 1, 4),
 )
 BURST_COUNT = 12
-PROBE_VERSION = 2
+PROBE_VERSION = 3
 HEARTBEAT_INTERVAL = 600
 PURITY_INTERVAL = 86400
+
+# Health (attack detection, direct machines only, 2026-12-07): the probe
+# samples the machine itself every 1 s (cheap /proc reads, in-memory
+# only) and piggybacks a window summary on the existing 10 s POST.
+# No extra requests, no extra D1 rows. Thresholds are starting values.
+HEALTH_CPU_THRESHOLD = 90.0  # percent
+HEALTH_NET_BPS_THRESHOLD = 100_000_000  # 100 Mbps in or out
+HEALTH_TCP_CONNS_THRESHOLD = 1000
+HEALTH_FAILED_LOGINS_THRESHOLD = 50  # in a 5-minute window
+HEALTH_ALERT_MIN_SAMPLES = 3  # of 10 one-second samples (Nezha 30% rule)
+HEALTH_FAILED_LOGINS_WINDOW = 300  # 5 minutes
+HEALTH_AUTH_LOG = "/var/log/auth.log"
 
 # Role-based measurement (2026-12-02): only direct measures the
 # 60-second latency series. Landing skips latency + route; relay skips
 # latency + purity. All roles measure interconnect weekly; landing and
 # relay send a 10-minute heartbeat instead of latency rounds.
 ROLE_SCHEDULE = {
-    "direct": {"latency": True, "purity": True, "route": True, "heartbeat": False},
-    "landing": {"latency": False, "purity": True, "route": False, "heartbeat": True},
-    "relay": {"latency": False, "purity": False, "route": True, "heartbeat": True},
+    "direct": {"latency": True, "purity": True, "route": True, "heartbeat": False, "health": True},
+    "landing": {"latency": False, "purity": True, "route": False, "heartbeat": True, "health": False},
+    "relay": {"latency": False, "purity": False, "route": True, "heartbeat": True, "health": False},
 }
 
 
 def role_schedule(role):
     return ROLE_SCHEDULE.get(role or "direct", ROLE_SCHEDULE["direct"])
+
+
+def _read_cpu_times():
+    # Returns (idle, total) from /proc/stat, or None.
+    try:
+        with open("/proc/stat", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("cpu "):
+                    parts = [float(v) for v in line.split()[1:]]
+                    total = sum(parts)
+                    idle = parts[3] + (parts[4] if len(parts) > 4 else 0.0)
+                    return idle, total
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _read_net_bytes():
+    # Returns (rx_bytes, tx_bytes) summed over non-loopback NICs, or None.
+    rx = tx = 0
+    try:
+        with open("/proc/net/dev", encoding="utf-8") as handle:
+            for line in handle:
+                if ":" not in line:
+                    continue
+                name, rest = line.split(":", 1)
+                if name.strip() == "lo":
+                    continue
+                fields = rest.split()
+                if len(fields) < 16:
+                    continue
+                rx += int(fields[0])
+                tx += int(fields[8])
+        return rx, tx
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _read_load1():
+    try:
+        with open("/proc/loadavg", encoding="utf-8") as handle:
+            return float(handle.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _load_threshold():
+    return float((os.cpu_count() or 1) * 2)
+
+
+class HealthSampler:
+    """1-second local sampler. Runs in a daemon thread; keeps only the
+    current 10 s window's peaks in memory. drain() returns the window
+    summary and resets it."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.window = self._empty_window()
+        self.prev_cpu = None
+        self.prev_net = None
+        self.prev_ts = None
+        self.thread = None
+
+    @staticmethod
+    def _empty_window():
+        return {
+            "peak_cpu": 0.0,
+            "peak_net_in_bps": 0,
+            "peak_net_out_bps": 0,
+            "peak_load1": 0.0,
+            "over_threshold": 0,
+            "first_crossing_ts": None,
+            "samples": 0,
+        }
+
+    def start(self):
+        if self.thread is not None:
+            return
+        self.thread = threading.Thread(target=self._loop, daemon=True, name="health-sampler")
+        self.thread.start()
+
+    def _loop(self):
+        while True:
+            try:
+                self._sample()
+            except Exception:
+                pass
+            time.sleep(1)
+
+    def _sample(self):
+        now = time.time()
+        cpu = None
+        times = _read_cpu_times()
+        if times is not None and self.prev_cpu is not None and self.prev_ts is not None:
+            prev_idle, prev_total = self.prev_cpu
+            idle, total = times
+            d_total = total - prev_total
+            d_idle = idle - prev_idle
+            if d_total > 0:
+                cpu = max(0.0, min(100.0, 100.0 * (1.0 - d_idle / d_total)))
+        if times is not None:
+            self.prev_cpu = times
+        net_in_bps = net_out_bps = None
+        net = _read_net_bytes()
+        if net is not None and self.prev_net is not None and self.prev_ts is not None:
+            dt = now - self.prev_ts
+            if dt > 0:
+                net_in_bps = max(0, int((net[0] - self.prev_net[0]) / dt))
+                net_out_bps = max(0, int((net[1] - self.prev_net[1]) / dt))
+        if net is not None:
+            self.prev_net = net
+        load1 = _read_load1()
+        self.prev_ts = now
+        over = False
+        if cpu is not None and cpu > HEALTH_CPU_THRESHOLD:
+            over = True
+        if net_in_bps is not None and net_in_bps > HEALTH_NET_BPS_THRESHOLD:
+            over = True
+        if net_out_bps is not None and net_out_bps > HEALTH_NET_BPS_THRESHOLD:
+            over = True
+        if load1 is not None and load1 > _load_threshold():
+            over = True
+        with self.lock:
+            w = self.window
+            if cpu is not None:
+                w["peak_cpu"] = max(w["peak_cpu"], cpu)
+            if net_in_bps is not None:
+                w["peak_net_in_bps"] = max(w["peak_net_in_bps"], net_in_bps)
+            if net_out_bps is not None:
+                w["peak_net_out_bps"] = max(w["peak_net_out_bps"], net_out_bps)
+            if load1 is not None:
+                w["peak_load1"] = max(w["peak_load1"], load1)
+            w["samples"] += 1
+            if over:
+                w["over_threshold"] += 1
+                if w["first_crossing_ts"] is None:
+                    w["first_crossing_ts"] = now
+
+    def drain(self):
+        with self.lock:
+            window = self.window
+            self.window = self._empty_window()
+        return window
+
+
+def count_tcp_connections():
+    # Count ESTABLISHED (01) + SYN-RECV (03) sockets from /proc.
+    # Cheap file read, done once per round (not per second).
+    total = 0
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                for i, line in enumerate(handle):
+                    if i == 0:
+                        continue
+                    parts = line.split()
+                    if len(parts) > 3 and parts[3] in ("01", "03"):
+                        total += 1
+        except OSError:
+            return None
+    return total
+
+
+def count_failed_logins_5min(state, now):
+    # Incremental tail of /var/log/auth.log: read only new lines since
+    # the last round, count "Failed password", keep a 5-minute window.
+    # Returns the 5-minute total, or None if the log is unreadable.
+    path = HEALTH_AUTH_LOG
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    offset = state.get("auth_log_offset")
+    inode = state.get("auth_log_inode")
+    # Log rotated or truncated: skip to the end (do not re-read history).
+    if inode != st.st_ino or offset is None or offset > st.st_size:
+        offset = st.st_size
+    count = 0
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as handle:
+            handle.seek(offset)
+            for line in handle:
+                if "Failed password" in line:
+                    count += 1
+            offset = handle.tell()
+    except OSError:
+        return None
+    state["auth_log_offset"] = offset
+    state["auth_log_inode"] = st.st_ino
+    window = state.setdefault("failed_logins_window", [])
+    window.append((now, count))
+    cutoff = now - HEALTH_FAILED_LOGINS_WINDOW
+    while window and window[0][0] < cutoff:
+        window.pop(0)
+    return sum(c for _, c in window)
 
 
 def purity_due(last_reported, now):
@@ -226,6 +434,33 @@ def run_once(panel, token, timeout, route_interval, state, backtrace_path=""):
     payload = {}
     if results:
         payload["results"] = results
+    # Health (direct only): 1 s local sampling, piggybacked on this
+    # 10 s POST. No extra requests. The sampler runs in a daemon
+    # thread; drain() returns this window's peaks and resets it.
+    if schedule.get("health"):
+        sampler = state.get("health_sampler")
+        if sampler is None:
+            sampler = HealthSampler()
+            sampler.start()
+            state["health_sampler"] = sampler
+        window = sampler.drain()
+        tcp_conns = count_tcp_connections()
+        failed_logins = count_failed_logins_5min(state, now)
+        alert = window["over_threshold"] >= HEALTH_ALERT_MIN_SAMPLES
+        if tcp_conns is not None and tcp_conns > HEALTH_TCP_CONNS_THRESHOLD:
+            alert = True
+        payload["health"] = {
+            "peak_cpu": round(window["peak_cpu"], 1),
+            "peak_net_in_bps": window["peak_net_in_bps"],
+            "peak_net_out_bps": window["peak_net_out_bps"],
+            "peak_load1": round(window["peak_load1"], 2),
+            "peak_tcp_conns": tcp_conns,
+            "failed_logins_5min": failed_logins,
+            "over_threshold": window["over_threshold"],
+            "samples": window["samples"],
+            "first_crossing_ts": window["first_crossing_ts"],
+            "alert": alert,
+        }
     # Purity is daily for direct + landing, only when due; relay never
     # measures it. (Before this change it was fetched and stored every
     # 60 seconds on every machine — 1440 writes a day each.)

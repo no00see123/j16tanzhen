@@ -11,16 +11,19 @@ import {
   eveningHint,
   expiryMark,
   feeCurrencySymbol,
+  healthStatus,
   inDaypart,
   inventoryLines,
   inventoryView,
   measurementSchedule,
+  measuresHealth,
   measuresLatency,
   measuresPurity,
   measuresRoute,
   nextInterconnectAt,
   nextPurityAt,
   normalizeFeeAmount,
+  parseHealth,
   parseInterconnect,
   parseInventory,
   parseMachineOrder,
@@ -183,6 +186,23 @@ assert(measuresPurity("direct") === true && measuresPurity("landing") === true, 
 assert(measuresPurity("relay") === false, "relay never measures purity");
 assert(measuresRoute("direct") === true && measuresRoute("relay") === true, "direct + relay measure the route");
 assert(measuresRoute("landing") === false, "landing never measures the route");
+
+// Health (attack detection, 2026-12-07): direct only, piggybacked on
+// the existing 10 s POST. Status precedence: attack > scanning >
+// congested > normal.
+assert(measuresHealth("direct") === true, "direct measures health");
+assert(measuresHealth("relay") === false && measuresHealth("landing") === false, "relay/landing do not measure health");
+assert(parseHealth(null).health === null, "no health field is fine");
+assert(parseHealth("junk").health === null, "malformed health is dropped, never a 400");
+assert(parseHealth({}).health === null, "empty health object is dropped");
+const parsed = parseHealth({ peak_cpu: 95, peak_net_out_bps: 200_000_000, peak_tcp_conns: 1200, failed_logins_5min: 3, alert: true, over_threshold: 5, samples: 10 });
+assert(parsed.health && parsed.health.peak_cpu === 95 && parsed.health.alert === true, "valid health is kept");
+assert(parseHealth({ peak_cpu: "95" }).health === null, "string peak is dropped");
+assert(healthStatus({ latencyBad: true, alert: true, failedLogins: 0 }) === "attack", "latency bad + metrics spiking is an attack");
+assert(healthStatus({ latencyBad: false, alert: false, failedLogins: 60 }) === "scanning", "many failed logins is a scan");
+assert(healthStatus({ latencyBad: true, alert: false, failedLogins: 0 }) === "congested", "latency bad with normal metrics is congestion");
+assert(healthStatus({ latencyBad: false, alert: false, failedLogins: 0 }) === "normal", "everything normal is normal");
+assert(healthStatus({ latencyBad: true, alert: true, failedLogins: 60 }) === "attack", "attack beats scanning");
 assert(PURITY_INTERVAL_MS === 24 * 60 * 60 * 1000, "purity is daily");
 assert(HEARTBEAT_INTERVAL_MS === 10 * 60 * 1000, "heartbeat is 10 minutes");
 assert(MIN_PROBE_VERSION === 2, "probe version gate");
@@ -371,5 +391,18 @@ assert(worker.includes("recentWeekKeys"), "panel must use recentWeekKeys for the
 assert(worker.includes("caches.default"), "panel must share one 60s server cache across tabs");
 assert(worker.includes("fresh=1"), "a fresh refresh must bypass the cache with ?fresh=1");
 assert(!/PANEL_SECRET\s*[:=]\s*["']/.test(worker), "worker must not assign a secret");
+// Health (attack detection, 2026-12-07): snapshot piggybacked on the
+// existing last_seen_at UPDATE (0 extra rows/writes); events only on
+// status change; panel returns the snapshot + 24 h events.
+assert(worker.includes("healthStatus"), "ingest must compute a health status");
+assert(worker.includes("parseHealth"), "ingest must parse the health field");
+assert(worker.includes("health_events"), "ingest/panel must use the health_events table");
+assert(worker.includes("health_status"), "machines must store the health status");
+assert(worker.includes("health_json"), "machines must store the health snapshot");
+assert(worker.includes("measuresHealth"), "config must gate health on role");
+const migration11 = fs.readFileSync(new URL("../migrations/0011_add_health.sql", import.meta.url), "utf8");
+assert(migration11.includes("ALTER TABLE machines ADD COLUMN health_status"), "0011 must add health_status");
+assert(migration11.includes("CREATE TABLE health_events"), "0011 must create health_events");
+assert(migration11.includes("started_at"), "health_events must keep the start time");
 
 console.log("logic tests passed");

@@ -1,11 +1,15 @@
 import {
+  HEALTH_LATENCY_BAD_MS,
   HEARTBEAT_INTERVAL_MS,
   INTERCONNECT_RETENTION_MS,
   MIN_PROBE_VERSION,
   PURITY_INTERVAL_MS,
+  healthStatus,
   inventoryView,
   measurementSchedule,
+  measuresHealth,
   measuresLatency,
+  parseHealth,
   parseInterconnect,
   parseInventory,
   parseMachineOrder,
@@ -104,6 +108,7 @@ async function panel(request, env, ctx) {
             m.probe_paused, m.route_status, m.purity_json,
             m.purity_fraud_score, m.purity_is_residential, m.purity_is_broadcast,
             m.purity_ip, m.purity_asn, m.purity_as_organization, m.purity_reported_at,
+            m.health_status, m.health_json, m.health_updated_at,
             m.plan_name, m.cpu_label, m.memory_label, m.traffic_label, m.expires_on,
             m.fee_cents, m.fee_period, m.fee_currency, m.sort_order,
             t.token_plain AS ingest_token
@@ -143,7 +148,7 @@ async function panel(request, env, ctx) {
       .bind(from.toISOString(), ...routeIds)
       .all()
     : Promise.resolve({ results: [] });
-  const [targetRows, measurementRows, routeRows, interconnectRows] = await Promise.all([
+  const [targetRows, measurementRows, routeRows, interconnectRows, healthEventRows] = await Promise.all([
     env.DB.prepare("SELECT id, isp, label, host, port, created_at FROM targets").all(),
     measurementQuery,
     routeQuery,
@@ -155,7 +160,32 @@ async function panel(request, env, ctx) {
     )
       .bind(...recentWeekKeys(now))
       .all(),
+    // Health events, last 24 h only. The table only ever holds
+    // abnormal events (a few rows a day at most), so this is cheap.
+    env.DB.prepare(
+      `SELECT machine_id, status, started_at, ended_at, peak_json
+       FROM health_events
+       WHERE started_at >= ?
+       ORDER BY started_at DESC`,
+    )
+      .bind(from.toISOString())
+      .all(),
   ]);
+
+  const healthEventsByMachine = new Map();
+  for (const row of healthEventRows.results) {
+    let list = healthEventsByMachine.get(row.machine_id);
+    if (!list) {
+      list = [];
+      healthEventsByMachine.set(row.machine_id, list);
+    }
+    list.push({
+      status: row.status,
+      started_at: row.started_at,
+      ended_at: row.ended_at,
+      peak: parseJsonObject(row.peak_json),
+    });
+  }
 
   const seriesByMachine = new Map();
   for (const row of measurementRows.results) {
@@ -250,6 +280,17 @@ async function panel(request, env, ctx) {
       reported_at: machine.purity_reported_at,
       detail: parseJsonObject(machine.purity_json),
     },
+    // Health (direct machines only): null when the probe never sent
+    // one (old probe, or landing/relay). The snapshot is the latest
+    // 10 s window; health_events holds the last 24 h of abnormals.
+    health: machine.health_json
+      ? {
+          status: machine.health_status || "normal",
+          updated_at: machine.health_updated_at,
+          detail: parseJsonObject(machine.health_json),
+        }
+      : null,
+    health_events: healthEventsByMachine.get(machine.id) ?? [],
     inventory: inventoryView(machine, now),
     interconnect: presentInterconnect(machine.role || "direct", interconnectByMachine.get(machine.id) || []),
     schedule: {
@@ -533,6 +574,7 @@ async function probeConfig(request, env) {
     purity_ip: machine?.purity_ip || null,
     purity_interval_seconds: PURITY_INTERVAL_MS / 1000,
     heartbeat_interval_seconds: HEARTBEAT_INTERVAL_MS / 1000,
+    health: measuresHealth(role),
     interconnect: probeInterconnectPayload(role, interconnectTargets.results, filled.results),
   });
 }
@@ -545,6 +587,9 @@ async function ingest(request, env) {
   if (body.error) return json({ error: body.error }, 400);
   const purity = parsePurity(body.value?.purity);
   if (purity.error) return json({ error: purity.error }, 400);
+  // Health is lenient: a malformed health field is dropped, never a
+  // 400 — it must not lose the latency data in the same report.
+  const { health } = parseHealth(body.value?.health);
   const hasResults = Array.isArray(body.value?.results) && body.value.results.length > 0;
   const hasRouteInput = Array.isArray(body.value?.routes) && body.value.routes.length > 0;
   const backtrace = parseBacktrace(body.value?.backtrace);
@@ -559,13 +604,14 @@ async function ingest(request, env) {
   const heartbeat = body.value?.heartbeat === true;
   const egressIp = parseHeartbeatIp(body.value?.egress_ip);
   if (egressIp?.error) return json({ error: "invalid_heartbeat" }, 400);
-  if (!hasResults && !purity.purity && !hasRouteInput && !backtrace.rows && !routeStatus && !interconnect.report && !heartbeat) {
+  if (!hasResults && !purity.purity && !hasRouteInput && !backtrace.rows && !routeStatus && !interconnect.report && !heartbeat && !health) {
     return json({ error: "invalid_results" }, 400);
   }
 
   const statements = [];
   let bucket = null;
   let accepted = 0;
+  let latencyBad = false;
   let targetsById = new Map();
   if (hasResults || hasRouteInput) {
     const targetRows = await env.DB.prepare("SELECT id, isp, host, port FROM targets").all();
@@ -576,6 +622,7 @@ async function ingest(request, env) {
     if (parsed.error) return json({ error: parsed.error }, 400);
     bucket = bucketStart(parsed.at);
     accepted = parsed.results.length;
+    latencyBad = parsed.results.some((r) => !r.ok || (r.latency != null && r.latency > HEALTH_LATENCY_BAD_MS));
     statements.push(
       ...parsed.results.map((result) =>
         env.DB.prepare(
@@ -652,6 +699,45 @@ async function ingest(request, env) {
       ),
     );
   }
+  // Health snapshot + status (direct machines only). The snapshot is
+  // piggybacked on the existing last_seen_at UPDATE below — 0 extra
+  // rows, 0 extra writes. Events are written only on status change.
+  const status = health
+    ? healthStatus({
+        latencyBad,
+        alert: health.alert === true,
+        failedLogins: health.failed_logins_5min,
+      })
+    : null;
+  const healthCols = health ? ", health_status = ?, health_json = ?, health_updated_at = ?" : "";
+  const healthVals = health ? [status, JSON.stringify(health), seenAt] : [];
+  if (health && status) {
+    const prev = await env.DB.prepare("SELECT health_status FROM machines WHERE id = ?").bind(machineId).first();
+    const prevStatus = prev?.health_status || "normal";
+    if (prevStatus !== status) {
+      if (prevStatus !== "normal") {
+        // Close the open event from the previous abnormal status.
+        statements.push(
+          env.DB.prepare("UPDATE health_events SET ended_at = ? WHERE machine_id = ? AND ended_at IS NULL").bind(seenAt, machineId),
+        );
+      }
+      if (status !== "normal") {
+        // Open a new event + prune events older than 24 h.
+        statements.push(
+          env.DB.prepare(
+            `INSERT INTO health_events (id, machine_id, status, started_at, ended_at, peak_json)
+             VALUES (?, ?, ?, ?, NULL, ?)`,
+          ).bind(crypto.randomUUID(), machineId, status, seenAt, JSON.stringify(health)),
+        );
+        statements.push(
+          env.DB.prepare("DELETE FROM health_events WHERE machine_id = ? AND started_at < ?").bind(
+            machineId,
+            new Date(Date.now() - RETENTION_MS).toISOString(),
+          ),
+        );
+      }
+    }
+  }
   if (purity.purity) {
     const report = purity.purity;
     statements.push(
@@ -665,7 +751,7 @@ async function ingest(request, env) {
            purity_asn = ?,
            purity_as_organization = ?,
            purity_reported_at = ?,
-           purity_json = ?
+           purity_json = ?${healthCols}
          WHERE id = ?`,
       ).bind(
         seenAt,
@@ -677,12 +763,13 @@ async function ingest(request, env) {
         report.org,
         seenAt,
         report.snapshot ? JSON.stringify(report.snapshot) : null,
+        ...healthVals,
         machineId,
       ),
     );
   } else {
     statements.push(
-      env.DB.prepare("UPDATE machines SET last_seen_at = ? WHERE id = ?").bind(seenAt, machineId),
+      env.DB.prepare(`UPDATE machines SET last_seen_at = ?${healthCols} WHERE id = ?`).bind(seenAt, ...healthVals, machineId),
     );
   }
   const storedRouteStatus = backtrace.rows || routes.routes.length > 0 ? "ok" : routeStatus;
