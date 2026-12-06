@@ -43,6 +43,24 @@ let draggingId = null;
 let sortMsg = "";
 let sortMsgError = false;
 let sortSaving = false;
+// Per-machine full collapse (2026-12-07): fold a whole card to just its
+// header so many machines fit on screen while sorting. Display-only,
+// kept in localStorage so a 5-minute refresh does not unfold it.
+const COLLAPSED_KEY = "j16-collapsed";
+let collapsedIds = new Set();
+try {
+  const saved = JSON.parse(localStorage.getItem(COLLAPSED_KEY) || "[]");
+  if (Array.isArray(saved)) collapsedIds = new Set(saved.filter((id) => typeof id === "string"));
+} catch {
+  collapsedIds = new Set();
+}
+function saveCollapsedIds() {
+  try {
+    localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsedIds]));
+  } catch {
+    // A folded card is a display preference; losing it is harmless.
+  }
+}
 
 document.addEventListener("click", (event) => {
   const button = event.target.closest("button");
@@ -71,6 +89,22 @@ document.addEventListener("click", (event) => {
     moveMachine(button.dataset.moveUp, -1);
   } else if (button.dataset.moveDown) {
     moveMachine(button.dataset.moveDown, 1);
+  } else if (button.dataset.collapse) {
+    // Full card collapse: fold to just the header, so many machines fit
+    // on screen while sorting. Instant (no re-fetch); the id is kept in
+    // localStorage so a 5-minute refresh does not unfold it.
+    const id = button.dataset.collapse;
+    if (collapsedIds.has(id)) collapsedIds.delete(id);
+    else collapsedIds.add(id);
+    saveCollapsedIds();
+    const card = button.closest(".card");
+    if (card) {
+      card.classList.toggle("collapsed", collapsedIds.has(id));
+      const folded = collapsedIds.has(id);
+      button.textContent = folded ? "▸" : "▾";
+      button.setAttribute("aria-label", folded ? "展开" : "折叠");
+      button.setAttribute("title", folded ? "展开这台机器" : "折叠这台机器，只留一行");
+    }
   } else if (button.id === "refresh") {
     refresh(true);
   } else if (button.id === "logout") {
@@ -1043,6 +1077,7 @@ function machineCard(machine, index = 0, total = 1, targets = []) {
             <span class="drag-handle" draggable="true" data-drag="${esc(machine.id)}" title="拖动排序" aria-label="拖动排序" role="button" tabindex="0">⠿</span>
             <button type="button" class="move-btn" data-move-up="${esc(machine.id)}" aria-label="上移" ${index === 0 ? "disabled" : ""}>↑</button>
             <button type="button" class="move-btn" data-move-down="${esc(machine.id)}" aria-label="下移" ${index === total - 1 ? "disabled" : ""}>↓</button>
+            <button type="button" class="collapse-btn" data-collapse="${esc(machine.id)}" aria-label="${collapsedIds.has(machine.id) ? "展开" : "折叠"}" title="${collapsedIds.has(machine.id) ? "展开这台机器" : "折叠这台机器，只留一行"}">${collapsedIds.has(machine.id) ? "▸" : "▾"}</button>
           </div>
           <div class="card-title">
             <h2>${esc(machine.name)}</h2>
@@ -1098,7 +1133,7 @@ function machineCard(machine, index = 0, total = 1, targets = []) {
   // -> health (direct only; status chip + 4 numbers, 24 h abnormals)
   // -> interconnect + route (one panel) -> delete/pause danger zone.
   // Latency numbers and chart styling are untouched.
-  return `<article class="card" data-machine-id="${esc(machine.id)}">${head}${inventory}${latency}${purity}${health}${netRoute}${footer}</article>`;
+  return `<article class="card${collapsedIds.has(machine.id) ? " collapsed" : ""}" data-machine-id="${esc(machine.id)}">${head}${inventory}${latency}${purity}${health}${netRoute}${footer}</article>`;
 }
 
 function showsHealth(role) {
