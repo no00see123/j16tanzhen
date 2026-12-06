@@ -116,6 +116,8 @@ document.addEventListener("click", (event) => {
     copyInstall(button);
   } else if (button.dataset.copyStop) {
     copyStop(button);
+  } else if (button.dataset.copyIp) {
+    copyIp(button);
   } else if (button.dataset.stopToggle) {
     const id = button.dataset.stopToggle;
     if (openStops.has(id)) openStops.delete(id);
@@ -343,6 +345,23 @@ async function removeMachine(id, name) {
 function deletedBannerHtml() {
   if (!deletedBanner) return "";
   return `<p class="deleted-banner" role="status">已删除「${esc(deletedBanner)}」 · 探针还没停，请在机器上跑停探针命令 <button type="button" data-copy-stop="banner">复制停探针命令</button></p>`;
+}
+
+// Purity module: the IP is a button — one tap copies it. The button
+// text is the IP itself, so after a copy it briefly shows 已复制 ✓ and
+// then goes back to the IP. A button inside .purity-top does not trigger
+// the module's IPpure jump (the handler only fires when no button was hit).
+async function copyIp(button) {
+  const text = button.dataset.copyIp;
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    button.textContent = "已复制 ✓";
+    setTimeout(() => { if (button.isConnected) button.textContent = text; }, 2000);
+  } catch {
+    button.textContent = "复制失败";
+    setTimeout(() => { if (button.isConnected) button.textContent = text; }, 2000);
+  }
 }
 
 async function copyInstall(button) {
@@ -1194,7 +1213,7 @@ const DAYPART_LABELS = { morning: "早间", afternoon: "午间", evening: "晚�
 function interconnectHtml(machine) {
   const info = machine.interconnect;
   if (!info || info.pending) {
-    return `<div class="interconnect"><h4>国际互联</h4><p class="hint">等待第一次国际互联探测。</p><p class="hint ic-method">VPS → Vultr 测速点 TCP 443，每时段 12 次取平均；不是测网站/测速。</p>${scheduleLine(machine, "interconnect")}</div>`;
+    return `<div class="interconnect"><p class="hint">等待第一次国际互联探测。</p><p class="hint ic-method">VPS → Vultr 测速点 TCP 443，每时段 12 次取平均；不是测网站/测速。</p>${scheduleLine(machine, "interconnect")}</div>`;
   }
   const regions = (info.regions || []).slice().sort((a, b) => {
     if (typeof a.avg_ms !== "number") return 1;
@@ -1217,10 +1236,12 @@ function interconnectHtml(machine) {
   const measured = new Set(info.dayparts || []);
   const dots = Object.entries(DAYPART_LABELS).map(([id, label]) => `<span class="daypart-dot${measured.has(id) ? " measured" : ""}"><span class="dot"></span>${esc(label)}</span>`).join("");
   const hint = info.hint ? `<span class="ic-hint-badge">⚠ ${esc(String(info.hint).replace(/。$/, ""))}</span>` : "";
-  return `<div class="interconnect"><h4>国际互联</h4>
+  // Compact (2026-12-07): no h4 — the section heading already says
+  // 国际互联 · 回程. The method line shares the daypart row instead of
+  // taking its own line.
+  return `<div class="interconnect">
     <div class="ic-bars">${bars}</div>
-    <div class="ic-foot"><span class="daypart-dots">${dots}</span>${hint}</div>
-    <p class="hint ic-method">VPS → Vultr 测速点 TCP 443，每时段 12 次取平均；不是测网站/测速。</p>
+    <div class="ic-foot"><span class="daypart-dots">${dots}</span><span class="hint ic-method">VPS → Vultr 测速点 TCP 443，每时段 12 次取平均；不是测网站/测速。</span>${hint}</div>
     ${scheduleLine(machine, "interconnect")}
   </div>`;
 }
@@ -1247,18 +1268,19 @@ function routeHtml(machine) {
       <tr${/超时|失败|无结果/.test(row.result || "") ? ' class="exception-row"' : ""}><td>${esc(row.city)}</td><td>${esc(ispName(row.isp))}</td><td>${esc(row.ip)}</td><td>${esc(row.result)}</td></tr>`).join("");
     const exceptions = backtraceExceptions(report.rows);
     const exceptionChips = exceptions.map((row) => `<span class="chip exception-chip">⚠ ${esc(row.city)}${esc(ispName(row.isp))} ${esc(row.result)}</span>`).join("");
-    return `<div class="route"><h4>回程</h4>
-      <p class="route-verdict">${esc(backtraceSummary(report.rows))}</p>
-      <p class="backtrace-summary">${esc(localTime(report.sampled_at))}${exceptionChips ? ` ${exceptionChips}` : ""}</p>
+    // Compact (2026-12-07): no h4 — the section heading already says
+    // 国际互联 · 回程. The verdict and the sample time share one line.
+    return `<div class="route">
+      <p class="route-verdict">${esc(backtraceSummary(report.rows))}<span class="route-time">${esc(localTime(report.sampled_at))}</span>${exceptionChips ? ` ${exceptionChips}` : ""}</p>
       <details class="backtrace-details"><summary>全部 ${report.rows.length} 行回程</summary>
       <table class="backtrace-table"><thead><tr><th>地区</th><th>运营商</th><th>目标</th><th>回程</th></tr></thead><tbody>${rows}</tbody></table>
       </details></div>`;
   }
   const routes = ISPS.map((isp) => ({ isp, sample: machine.routes?.[isp.key] })).filter((item) => item.sample);
   if (!routes.length) {
-    return `<div class="route"><h4>回程</h4><p class="hint">${esc(routeStatusText(machine.route_status))}</p></div>`;
+    return `<div class="route"><p class="hint">${esc(routeStatusText(machine.route_status))}</p></div>`;
   }
-  return `<div class="route"><h4>回程</h4>${routes.map(({ isp, sample }) => `
+  return `<div class="route">${routes.map(({ isp, sample }) => `
     <p><strong>${isp.name}</strong> ${esc(lineQuality(sample.line_label))} · ${esc(localTime(sample.sampled_at))}</p>
     <details><summary>实测跳点</summary><ol>${(sample.hops || []).map((hop) => `<li>${esc(hopText(hop))}</li>`).join("")}</ol></details>`).join("")}</div>`;
 }
@@ -1388,18 +1410,21 @@ function purityHtml(machine) {
   const asn = detail.asn || purity.asn;
   const org = detail.asOrganization || purity.as_organization;
   const geo = [detail.country || detail.countryCode, detail.city].filter(Boolean).join(" ");
-  const chips = [];
-  chips.push(residential === true ? "住宅" : residential === false ? "非住宅" : null);
-  chips.push(broadcast === true ? "广播地址" : broadcast === false ? "非广播" : null);
-  if (geo) chips.push(geo);
-  if (org) chips.push(org);
-  const shownChips = chips.filter(Boolean).slice(0, 6);
-  const extraChips = chips.filter(Boolean).length - shownChips.length;
+  // Tags, not yes/no: each IP attribute is one tag. A non-residential IP
+  // is a datacenter IP (机房); a non-broadcast IP is a native one (原生).
+  // The score lives only in the dial — the old 欺诈分/住宅/广播 metric
+  // row repeated it and is gone. ASN, schedule and the IPpure link fold.
+  const tags = [];
+  if (residential === true) tags.push("住宅");
+  else if (residential === false) tags.push("机房");
+  if (broadcast === true) tags.push("广播");
+  else if (broadcast === false) tags.push("原生");
   const band = purityBand(score);
   const color = purityBandColor(score);
   const frac = Math.max(0, Math.min(100, Number(score))) / 100;
   const circ = 2 * Math.PI * 62;
   const dash = (frac * circ).toFixed(1);
+  const asnLine = asn ? `<p class="purity-asn"><span class="purity-fact-label">ASN</span> ${esc([asn, org].filter(Boolean).join(" "))}</p>` : "";
   return `<section class="purity purity-top"><h3>纯净度</h3>
     <div class="purity-main">
       <div class="purity-left">
@@ -1415,18 +1440,15 @@ function purityHtml(machine) {
       </div>
       <div class="purity-right">
         <div class="purity-facts-top">
-          <span class="purity-fact"><span class="purity-fact-label">IP</span><span class="purity-fact-value">${esc(ip || "—")}</span></span>
-          <span class="purity-fact"><span class="purity-fact-label">ASN</span><span class="purity-fact-value">${esc(asn ? `${asn} ${org || ""}`.trim() : "—")}</span></span>
+          <span class="purity-fact"><span class="purity-fact-label">IP</span><button type="button" class="purity-ip" data-copy-ip="${esc(ip)}" title="点一下复制 IP">${esc(ip || "—")}</button></span>
           <span class="purity-fact"><span class="purity-fact-label">位置</span><span class="purity-fact-value">${esc(geo || "—")}</span></span>
         </div>
-        <div class="purity-facts">${[...shownChips.map((fact) => `<span class="chip">${esc(fact)}</span>`), ...(extraChips > 0 ? [`<span class="chip">+${extraChips}</span>`] : [])].join("")}</div>
-        <div class="purity-metrics">
-          <span class="purity-metric"><span class="purity-fact-label">欺诈分</span><span class="purity-metric-value">${esc(formatScore(score))}</span></span>
-          <span class="purity-metric"><span class="purity-fact-label">住宅</span><span class="purity-metric-value">${residential === true ? "是" : residential === false ? "否" : "—"}</span></span>
-          <span class="purity-metric"><span class="purity-fact-label">广播</span><span class="purity-metric-value">${broadcast === true ? "是" : broadcast === false ? "否" : "—"}</span></span>
-        </div>
-        ${scheduleLine(machine, "purity")}
-        <a class="purity-link" href="https://ippure.com/" target="_blank" rel="noopener noreferrer">在 IPpure 查看完整报告 ↗</a>
+        ${tags.length ? `<div class="purity-facts">${tags.map((tag) => `<span class="chip">${esc(tag)}</span>`).join("")}</div>` : ""}
+        <details class="purity-more"><summary>更多信息</summary>
+          ${asnLine}
+          ${scheduleLine(machine, "purity")}
+          <a class="purity-link" href="https://ippure.com/" target="_blank" rel="noopener noreferrer">在 IPpure 查看完整报告 ↗</a>
+        </details>
       </div>
     </div>
   </section>`;
@@ -1532,9 +1554,9 @@ function purityLines(machine) {
   const residential = flag(detail.isResidential ?? purity.is_residential);
   const broadcast = flag(detail.isBroadcast ?? purity.is_broadcast);
   if (residential === true) lines.push("住宅");
-  else if (residential === false) lines.push("非住宅");
-  if (broadcast === true) lines.push("广播地址");
-  else if (broadcast === false) lines.push("非广播");
+  else if (residential === false) lines.push("机房");
+  if (broadcast === true) lines.push("广播");
+  else if (broadcast === false) lines.push("原生");
   const asn = detail.asn || purity.asn;
   const org = detail.asOrganization || purity.as_organization;
   if (asn || org) lines.push(`ASN ${[asn, org].filter(Boolean).join(" ")}`);

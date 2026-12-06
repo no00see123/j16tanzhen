@@ -419,16 +419,33 @@ assert(worker.includes("await invalidatePanelCache();"), "deleteMachine and crea
 assert(app.includes('details class="danger-zone"'), "the danger zone must be a foldable details element");
 assert(app.includes("openDanger"), "the danger zone open state must survive a refresh");
 // Compact (2026-12-07): one machine was two screens tall. Latency and
-// purity sit side by side in one row when both exist; the chart is
-// shorter and the purity dial is smaller. No module is removed.
+// purity sit side by side in one row when both exist; the space comes
+// from the interconnect block and the purity module, never from the
+// latency chart (the chart stays full height). No module is removed.
 const chart = fs.readFileSync(new URL("../public/chart.js", import.meta.url), "utf8");
 const css = fs.readFileSync(new URL("../public/app.css", import.meta.url), "utf8");
 assert(app.includes('<div class="card-mid">'), "latency and purity must share one row when both exist");
 assert(app.includes('width="104" height="104"'), "the purity dial must be 104px, not 144px");
-assert(chart.includes("const PLOT_BOTTOM = 160;"), "the chart plot must be 160px, not 244px");
+assert(chart.includes("const PLOT_BOTTOM = 244;"), "the chart must stay full height, never shrunk to save space");
 assert(css.includes(".card-mid { display: grid;"), "the mid row must be a two column grid");
 assert(css.includes("grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);"), "the mid row must give latency more width than purity");
 assert(css.includes(".card { padding: 12px; }"), "the card padding must be 12px, not 16px");
 assert(css.includes(".purity-dial { position: relative; width: 104px; height: 104px;"), "the purity dial CSS must be 104px");
+// Purity module (2026-12-07): the score lives only in the dial, the IP
+// is a copy button, the IP type is tags not yes/no, and the rest folds.
+assert(app.includes('data-copy-ip='), "the IP must be a copy button");
+assert(app.includes("async function copyIp(button)"), "a copyIp handler must copy the IP");
+assert(!app.includes('<span class="purity-fact-label">欺诈分</span>'), "the purity score must not be repeated as text");
+assert(!app.includes("非住宅") && !app.includes("非广播"), "residential and broadcast must be tags, not yes/no");
+assert(app.includes("机房") && app.includes("原生"), "a datacenter IP gets a 机房 tag and a native IP gets a 原生 tag");
+assert(app.includes('details class="purity-more"'), "the extra purity info must fold");
+assert(app.includes("purity-metrics") === false, "the old yes/no metrics row must be gone");
+// Interconnect (2026-12-07): the space comes from here. No h4 subheads
+// (the section heading already says it), the method shares the daypart
+// row, and the route verdict shares a line with the sample time.
+assert(!app.includes("<h4>国际互联</h4>") && !app.includes("<h4>回程</h4>"), "the interconnect and route must not repeat their headings");
+assert(app.includes('class="route-time"'), "the route sample time must share the verdict line");
+assert(css.includes("font-size: 16px; font-weight: 700; color: var(--text);"), "the interconnect values must be 16px, not 20px");
+assert(css.includes(".ic-track { flex: none; width: 100%; min-width: 0; height: 4px;"), "the interconnect bars must be 4px, not 6px");
 
 console.log("logic tests passed");

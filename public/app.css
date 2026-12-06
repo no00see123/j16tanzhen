@@ -317,7 +317,8 @@ button.scale-toggle[aria-pressed="true"] { background: var(--accent-bg); color: 
 .route, .interconnect { font-size: 14px; color: var(--text-2); }
 .route p, .interconnect p { margin: 0.15rem 0; }
 .route-verdict { font-size: 18px; font-weight: 700; color: var(--text); margin: 0.15rem 0; }
-.backtrace-summary { margin: 0.3rem 0; display: flex; flex-wrap: wrap; gap: 0.35rem 0.5rem; align-items: center; }
+/* Compact (2026-12-07): the sample time shares the verdict line. */
+.route-time { font-size: 13px; font-weight: 400; color: var(--muted); margin-left: 8px; }
 .backtrace-details { margin-top: 0.3rem; }
 .backtrace-details summary { cursor: pointer; width: fit-content; color: var(--muted); font-size: 13px; }
 .backtrace-table { font-size: 13px; }
@@ -328,12 +329,13 @@ button.scale-toggle[aria-pressed="true"] { background: var(--accent-bg); color: 
 /* Interconnect bars: fastest first; bar length encodes the ms value.
    Fastest region's bar is green, the rest quiet; a failed region is red text, no bar. */
 /* Interconnect (PR9): 5 regions in five equal columns on wide cards,
-   6px bars, 13px labels, 20px values — all 5 regions + values + daypart
-   dots + the evening badge stay visible at a glance. No collapse. */
-/* PR9: five regions in five equal columns — label, 20px value with a
+   4px bars, 13px labels, 16px values — all 5 regions + values + daypart
+   dots stay visible at a glance. The values were 20px; compact
+   (2026-12-07) shrinks them so this block gives back its height. No collapse. */
+/* PR9: five regions in five equal columns — label, 16px value with a
    coloured dot, bar underneath. (The 2-column grid made the section
    half-empty on wide cards.) */
-.ic-bars { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin: 8px 0 4px; }
+.ic-bars { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin: 8px 0 4px; }
 .ic-row { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; }
 .ic-label { flex: none; font-size: 13px; font-weight: 700; color: var(--text-2); white-space: nowrap; }
 .ic-val-row { display: flex; align-items: center; gap: 6px; }
@@ -341,15 +343,16 @@ button.scale-toggle[aria-pressed="true"] { background: var(--accent-bg); color: 
 .ic-dot.warn { background: var(--warn); }
 .ic-dot.bad { background: var(--bad); }
 .ic-dot.failed { background: var(--bad); }
-.ic-track { flex: none; width: 100%; min-width: 0; height: 6px; background: var(--muted-bg); border-radius: var(--radius-pill); overflow: hidden; }
+.ic-track { flex: none; width: 100%; min-width: 0; height: 4px; background: var(--muted-bg); border-radius: var(--radius-pill); overflow: hidden; }
 .ic-fill { display: block; height: 100%; background: var(--accent-strong); border-radius: var(--radius-pill); }
 .ic-row.fastest .ic-fill { background: var(--ok); }
 .ic-row.failed .ic-track { background: transparent; }
-.ic-val { flex: none; text-align: left; font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 20px; font-weight: 700; color: var(--text); white-space: nowrap; }
+.ic-val { flex: none; text-align: left; font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 16px; font-weight: 700; color: var(--text); white-space: nowrap; }
 .ic-unit { font-size: 13px; color: var(--muted); }
 .ic-row.failed .ic-val { color: var(--bad); }
 .ic-foot { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; align-items: center; margin-top: 4px; }
 .ic-method { font-size: 13px; color: var(--faint); margin: 2px 0 0; }
+.ic-foot .ic-method { margin: 0; }
 /* Interconnect + route as one panel (PR8): a raised panel with one
    heading, instead of two loose sections with big gaps between them. */
 .card > section.net-route { border-top: none; padding-top: 0; margin-top: 8px; background: var(--card-raised); border: 1px solid var(--line); border-radius: var(--radius-lg); padding: 10px; }
@@ -382,12 +385,20 @@ button.scale-toggle[aria-pressed="true"] { background: var(--accent-bg); color: 
 .purity-main { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 14px; align-items: start; margin-top: 8px; }
 .purity-left { display: flex; flex-direction: column; align-items: center; gap: 8px; }
 .purity-right { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-.purity-facts-top { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
-.purity-fact, .purity-metric { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+/* Compact (2026-12-07): the top facts are only IP + location now (ASN
+   folded). Two columns, not three. */
+.purity-facts-top { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.purity-fact { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .purity-fact-label { font-size: 13px; color: var(--faint); }
 .purity-fact-value { font-size: 15px; color: var(--text-2); word-break: break-all; }
-.purity-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
-.purity-metric-value { font-size: 14px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
+/* The IP is a button: one tap copies it. It looks like a plain value
+   until hovered, so it does not add visual weight. */
+.purity-ip { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 15px; color: var(--text-2); background: none; border: none; padding: 0; cursor: pointer; text-align: left; word-break: break-all; }
+.purity-ip:hover { color: var(--accent-strong); text-decoration: underline dotted; }
+/* Folded extras: ASN, schedule and the IPpure link. */
+.purity-more { margin-top: 2px; }
+.purity-more summary { cursor: pointer; width: fit-content; color: var(--muted); font-size: 13px; }
+.purity-asn { font-size: 13px; color: var(--muted); margin: 6px 0 0; }
 .purity .chip { font-size: 14px; font-weight: 400; color: var(--muted); min-height: 28px; display: inline-flex; align-items: center; }
 /* Score dial: 64px ring, number + band inside, ring coloured by band.
    A 0-100 rating is a gauge — appropriate here, unlike latency. */
