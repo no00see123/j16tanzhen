@@ -380,6 +380,7 @@ async function createMachine(request, env) {
       "INSERT INTO ingest_tokens (machine_id, token_hash, created_at, token_plain) VALUES (?, ?, ?, ?)",
     ).bind(id, await sha256Hex(token), createdAt, token),
   ]);
+  await invalidatePanelCache();
   return json(
     { id, name, role, created_at: createdAt, public_ipv4: publicIpv4, check_port: checkPort, token },
     201,
@@ -434,6 +435,20 @@ async function updateInventory(request, env, id) {
   return json({ ok: true, inventory: inventoryView({ ...fields, cpu_label: fields.cpu, memory_label: fields.memory, traffic_label: fields.traffic }) });
 }
 
+// Invalidate the 60s panel cache after a mutation that adds or removes
+// a machine. A fresh read (?fresh=1) does not rewrite the cache, so
+// without this a non-fresh /api/panel read within 60s serves the stale
+// cached payload and a deleted machine pops back up. A cache failure
+// must never fail the mutation (the entry self-expires in 60s).
+async function invalidatePanelCache() {
+  if (typeof caches === "undefined") return;
+  try {
+    await caches.default.delete(PANEL_CACHE_URL);
+  } catch {
+    // Ignore: the stale entry self-expires in 60s.
+  }
+}
+
 async function deleteMachine(request, env, id) {
   const auth = await requirePanel(request, env);
   if (auth) return auth;
@@ -447,6 +462,7 @@ async function deleteMachine(request, env, id) {
     env.DB.prepare("DELETE FROM ingest_tokens WHERE machine_id = ?").bind(id),
     env.DB.prepare("DELETE FROM machines WHERE id = ?").bind(id),
   ]);
+  await invalidatePanelCache();
   return json({ ok: true });
 }
 
