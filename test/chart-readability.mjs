@@ -7,6 +7,10 @@ sandbox.window = sandbox;
 vm.createContext(sandbox);
 vm.runInContext(code, sandbox);
 const { scaleFor, timeTicks, labelSpikes, yTicks } = sandbox.J16Chart;
+// The time axis sits under the plot. Read the plot bottom from the
+// source so the assertion follows the chart height (the compact pass
+// shortened it from 244 to 160) instead of hardcoding an old pixel.
+const plotBottom = Number(/const PLOT_BOTTOM = (\d+);/.exec(code)?.[1] ?? 244);
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -161,13 +165,13 @@ sandbox.J16Chart.mount(host, {
 });
 const timeLabels = texts.filter((item) => /^\d{1,2}:\d{2}$/.test(item.text) || /^\d{1,2}\/\d{1,2} \d{2}:\d{2}$/.test(item.text));
 assert(timeLabels.length >= 4, `time axis has ${timeLabels.length} labels`);
-assert(timeLabels.every((item) => item.y > 200), "time labels must sit under the plot");
+assert(timeLabels.every((item) => item.y > plotBottom), "time labels must sit under the plot");
 // Spike labels now read "联通1200" (ISP + true value, PR5) and the limit is
 // 6, not 4 — the largest spike must never be dropped. Parse the trailing number.
 const spikeValueOf = (text) => { const m = /\d+$/.exec(String(text)); return m ? Number(m[0]) : NaN; };
 const valueLabels = texts.filter((item) => spikeValueOf(item.text) >= 1000);
 assert(valueLabels.length > 0 && valueLabels.length <= 6, `spike value labels ${valueLabels.length}`);
 assert(valueLabels.every((item) => item.y < 30), "spike values must stay in the top gutter");
-assert(!texts.some((item) => Number(item.text) >= 300 && item.y > 180), "latency numbers must not cover the time axis");
+assert(!texts.some((item) => Number(item.text) >= 300 && item.y > plotBottom), "latency numbers must not cover the time axis");
 
 console.log(`typical ${typical.min}-${typical.max}; stable ${stableOnly.min}-${stableOnly.max}; low ${lowOnly.min}-${lowOnly.max}; noisy max ${Math.round(noisyScale.max)}; yTicks ${yTickValues.join(",")}; ticks ${ticks.length}; labels ${labels.length}; painted time ${timeLabels.length}`);

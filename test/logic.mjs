@@ -418,5 +418,17 @@ assert(worker.includes("await invalidatePanelCache();"), "deleteMachine and crea
 // unless the user opened it (openDanger is captured across refreshes).
 assert(app.includes('details class="danger-zone"'), "the danger zone must be a foldable details element");
 assert(app.includes("openDanger"), "the danger zone open state must survive a refresh");
+// Compact (2026-12-07): one machine was two screens tall. Latency and
+// purity sit side by side in one row when both exist; the chart is
+// shorter and the purity dial is smaller. No module is removed.
+const chart = fs.readFileSync(new URL("../public/chart.js", import.meta.url), "utf8");
+const css = fs.readFileSync(new URL("../public/app.css", import.meta.url), "utf8");
+assert(app.includes('<div class="card-mid">'), "latency and purity must share one row when both exist");
+assert(app.includes('width="104" height="104"'), "the purity dial must be 104px, not 144px");
+assert(chart.includes("const PLOT_BOTTOM = 160;"), "the chart plot must be 160px, not 244px");
+assert(css.includes(".card-mid { display: grid;"), "the mid row must be a two column grid");
+assert(css.includes("grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);"), "the mid row must give latency more width than purity");
+assert(css.includes(".card { padding: 12px; }"), "the card padding must be 12px, not 16px");
+assert(css.includes(".purity-dial { position: relative; width: 104px; height: 104px;"), "the purity dial CSS must be 104px");
 
 console.log("logic tests passed");

@@ -7,7 +7,10 @@
   const SGT = 8 * 60 * 60 * 1000;
   const views = new Map();
   const PLOT_TOP = 24;
-  const PLOT_BOTTOM = 244;
+  // Compact (2026-12-07): the plot was 244px tall and pushed a card to
+  // two screens. 160px keeps every value and spike at its true height
+  // (the Y axis auto-centres), it only makes the chart shorter.
+  const PLOT_BOTTOM = 160;
   const AXIS_H = 22;
   const RULER_H = 32;
   const CANVAS_H = PLOT_BOTTOM + AXIS_H + RULER_H;
