@@ -61,6 +61,62 @@ export function measuresRoute(role) {
   return role !== "landing";
 }
 
+// Health (attack detection, 2026-12-07): direct machines only. The
+// probe samples locally every 1 s and piggybacks a window summary on
+// the existing 10 s POST, so there are no extra requests and no extra
+// D1 rows for the snapshot.
+export function measuresHealth(role) {
+  return role === "direct";
+}
+
+// Health status thresholds (starting values, tune from real peaks).
+export const HEALTH_FAILED_LOGINS_THRESHOLD = 50; // in a 5-minute window
+export const HEALTH_LATENCY_BAD_MS = 1000; // any ISP latency above this, or a failed probe
+
+// Lenient parse: a malformed health field is dropped, never a 400 —
+// it must not lose the latency data in the same report.
+export function parseHealth(value) {
+  if (value == null) return { health: null };
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { health: null };
+  const num = (v, min, max) => {
+    if (typeof v !== "number" || !Number.isFinite(v) || v < min || v > max) return null;
+    return v;
+  };
+  const int = (v, min, max) => {
+    if (typeof v !== "number" || !Number.isInteger(v) || v < min || v > max) return null;
+    return v;
+  };
+  const health = {
+    peak_cpu: num(value.peak_cpu, 0, 100),
+    peak_net_in_bps: int(value.peak_net_in_bps, 0, 10_000_000_000),
+    peak_net_out_bps: int(value.peak_net_out_bps, 0, 10_000_000_000),
+    peak_load1: num(value.peak_load1, 0, 10000),
+    peak_tcp_conns: int(value.peak_tcp_conns, 0, 1000000),
+    failed_logins_5min: int(value.failed_logins_5min, 0, 1000000),
+    over_threshold: int(value.over_threshold, 0, 3600),
+    samples: int(value.samples, 0, 3600),
+    first_crossing_ts: typeof value.first_crossing_ts === "number" && Number.isFinite(value.first_crossing_ts) ? value.first_crossing_ts : null,
+    alert: value.alert === true,
+  };
+  // A health object with no usable field at all is dropped.
+  if (
+    health.peak_cpu == null && health.peak_net_in_bps == null && health.peak_net_out_bps == null &&
+    health.peak_load1 == null && health.peak_tcp_conns == null && health.failed_logins_5min == null
+  ) {
+    return { health: null };
+  }
+  return { health };
+}
+
+// Status from this round's latency + health. Precedence:
+// attack > scanning > congested > normal.
+export function healthStatus({ latencyBad, alert, failedLogins }) {
+  if (latencyBad && alert) return "attack";
+  if (failedLogins != null && failedLogins > HEALTH_FAILED_LOGINS_THRESHOLD) return "scanning";
+  if (latencyBad) return "congested";
+  return "normal";
+}
+
 export function showsInterconnect(role) {
   return role === "direct" || role === "relay" || role === "landing";
 }
