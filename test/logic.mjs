@@ -446,4 +446,14 @@ assert(app.includes('class="route-time"'), "the route sample time must share the
 assert(css.includes("font-size: 16px; font-weight: 700; color: var(--text);"), "the interconnect values must be 16px, not 20px");
 assert(css.includes(".ic-track { flex: none; width: 100%; min-width: 0; height: 4px;"), "the interconnect bars must be 4px, not 6px");
 
+// Health events split (2026-12-08): line congestion and machine
+// over-threshold are two different causes, so they get two separate
+// 24 h lists. Congested is the line list; attack and scanning are the
+// machine list. The old single combined list must be gone.
+assert(app.includes("24 小时异常线路记录"), "the line events must have their own 24 h list");
+assert(app.includes("24 小时机器异常记录"), "the machine events must have their own 24 h list");
+assert(app.includes('event.status === "congested"'), "congested must go to the line list");
+assert(app.includes('event.status === "attack" || event.status === "scanning"'), "attack and scanning must go to the machine list");
+assert(!app.includes("24 小时异常记录（${events.length}）"), "the old combined 24 h list must be gone");
+
 console.log("logic tests passed");

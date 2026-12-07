@@ -1505,7 +1505,13 @@ function healthHtml(machine) {
     summary = `<p class="health-summary">${esc(parts.join("，") || statusText)}${started ? ` · 自 ${esc(started)}` : ""}</p>`;
   }
   const events = machine.health_events || [];
-  const eventLines = events.map((event) => {
+  // Split (2026-12-08): line congestion and machine over-threshold are
+  // two different causes, so they get two separate 24 h lists. Congested
+  // is a pure line event (latency bad, machine fine). Attack and scanning
+  // are machine events (the machine is over threshold or being hit).
+  const lineEvents = events.filter((event) => event.status === "congested");
+  const machineEvents = events.filter((event) => event.status === "attack" || event.status === "scanning");
+  const eventLines = (list) => list.map((event) => {
     const peak = event.peak || {};
     const peakText = [];
     if (peak.peak_cpu != null) peakText.push(`CPU ${Math.round(peak.peak_cpu)}%`);
@@ -1519,8 +1525,8 @@ function healthHtml(machine) {
     const durText = dur == null ? "进行中" : dur >= 60 ? `持续 ${Math.round(dur / 60)} 分钟` : `持续 ${dur} 秒`;
     return `<li>${esc(localTime(event.started_at))} · ${esc(HEALTH_STATUS_TEXT[event.status] || event.status)} · ${esc(peakText.join("，") || "—")} · ${esc(durText)}</li>`;
   }).join("");
-  const eventsHtml = events.length
-    ? `<details class="health-events"><summary>24 小时异常记录（${events.length}）</summary><ul>${eventLines}</ul></details>`
+  const eventsHtml = lineEvents.length || machineEvents.length
+    ? `${lineEvents.length ? `<details class="health-events"><summary>24 小时异常线路记录（${lineEvents.length}）</summary><ul>${eventLines(lineEvents)}</ul></details>` : ""}${machineEvents.length ? `<details class="health-events"><summary>24 小时机器异常记录（${machineEvents.length}）</summary><ul>${eventLines(machineEvents)}</ul></details>` : ""}`
     : `<p class="health-events-empty">24 小时内无异常</p>`;
   return `<section class="health"><h3>机器状态</h3>
     <div class="health-main">
