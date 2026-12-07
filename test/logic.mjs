@@ -418,17 +418,15 @@ assert(worker.includes("await invalidatePanelCache();"), "deleteMachine and crea
 // unless the user opened it (openDanger is captured across refreshes).
 assert(app.includes('details class="danger-zone"'), "the danger zone must be a foldable details element");
 assert(app.includes("openDanger"), "the danger zone open state must survive a refresh");
-// Compact (2026-12-07): one machine was two screens tall. Latency and
-// purity sit side by side in one row when both exist; the space comes
-// from the interconnect block and the purity module, never from the
-// latency chart (the chart stays full height). No module is removed.
+// Compact (2026-12-07): one machine was two screens tall. The space
+// comes from the interconnect block and the purity module, never from
+// the latency chart (the chart stays full height and full width — the
+// purity module must not share its row). No module is removed.
 const chart = fs.readFileSync(new URL("../public/chart.js", import.meta.url), "utf8");
 const css = fs.readFileSync(new URL("../public/app.css", import.meta.url), "utf8");
-assert(app.includes('<div class="card-mid">'), "latency and purity must share one row when both exist");
+assert(!app.includes('<div class="card-mid">'), "the purity module must not share the chart row");
 assert(app.includes('width="104" height="104"'), "the purity dial must be 104px, not 144px");
 assert(chart.includes("const PLOT_BOTTOM = 244;"), "the chart must stay full height, never shrunk to save space");
-assert(css.includes(".card-mid { display: grid;"), "the mid row must be a two column grid");
-assert(css.includes("grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);"), "the mid row must give latency more width than purity");
 assert(css.includes(".card { padding: 12px; }"), "the card padding must be 12px, not 16px");
 assert(css.includes(".purity-dial { position: relative; width: 104px; height: 104px;"), "the purity dial CSS must be 104px");
 // Purity module (2026-12-07): the score lives only in the dial, the IP

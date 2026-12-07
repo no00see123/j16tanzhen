@@ -301,12 +301,6 @@ button.scale-toggle[aria-pressed="true"] { background: var(--accent-bg); color: 
   padding-top: 8px;
   margin-top: 8px;
 }
-/* Compact (2026-12-07): latency + purity sit side by side in one row
-   instead of stacking. The row carries the top border once; the two
-   modules inside it carry none. On a narrow screen it falls back to a
-   single column. */
-.card-mid { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 16px; border-top: 1px solid var(--line-faint); padding-top: 8px; margin-top: 8px; }
-.card-mid > section, .card-mid > .purity { border-top: none; padding-top: 0; margin-top: 0; min-width: 0; }
 /* Identity line under the vendor name: public IP:port + ITDOG link. */
 .identity-meta a { color: var(--muted); }
 .net-route > h3, .purity-top h3 { margin: 0 0 2px; font-size: 13px; font-weight: 600; color: var(--muted); }
@@ -593,10 +587,6 @@ a:hover { text-decoration: underline; color: var(--accent-strong); }
   .head-status { justify-content: flex-start; }
   .cv-num { font-size: 32px; }
   .current-value { min-width: 0; }
-  /* Compact: the two column mid row stacks back to one column, and the
-     second module gets its separator border back. */
-  .card-mid { grid-template-columns: 1fr; }
-  .card-mid > section + section, .card-mid > .purity { border-top: 1px solid var(--line-faint); padding-top: 8px; margin-top: 8px; }
   .purity-main { grid-template-columns: 1fr; justify-items: center; }
   .purity-right { width: 100%; }
   .ic-bars { grid-template-columns: repeat(5, 1fr); gap: 8px; }

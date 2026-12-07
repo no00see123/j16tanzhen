@@ -1072,13 +1072,6 @@ function machineCard(machine, index = 0, total = 1, targets = []) {
   const health = showsHealth(role) ? healthHtml(machine) : "";
   const route = showsRoute(role) ? routeHtml(machine) : "";
   const interconnect = showsInterconnect(role) ? interconnectHtml(machine) : "";
-  // Compact (2026-12-07): on a direct machine the latency chart and the
-  // purity module sit side by side in one row instead of stacking, which
-  // is what pushed a card to two screens. Only when both exist; a
-  // landing machine keeps purity full width and a relay keeps neither.
-  const mid = latency && purity
-    ? `<div class="card-mid">${latency}${purity}</div>`
-    : `${latency}${purity}`;
   // PR8 module 5: interconnect + route are one panel with one heading.
   // Bars, daypart dots, evening badge, verdict + exception chips and the
   // collapsed 12-row table are all unchanged inside it.
@@ -1164,7 +1157,7 @@ function machineCard(machine, index = 0, total = 1, targets = []) {
   // -> health (direct only; status chip + 4 numbers, 24 h abnormals)
   // -> interconnect + route (one panel) -> delete/pause danger zone.
   // Latency numbers and chart styling are untouched.
-  return `<article class="card${collapsedIds.has(machine.id) ? " collapsed" : ""}" data-machine-id="${esc(machine.id)}">${head}${inventory}${mid}${health}${netRoute}${footer}</article>`;
+  return `<article class="card${collapsedIds.has(machine.id) ? " collapsed" : ""}" data-machine-id="${esc(machine.id)}">${head}${inventory}${latency}${purity}${health}${netRoute}${footer}</article>`;
 }
 
 function showsHealth(role) {
