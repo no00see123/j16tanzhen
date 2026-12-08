@@ -4,6 +4,7 @@ import {
   INTERCONNECT_RETENTION_MS,
   MIN_PROBE_VERSION,
   PURITY_INTERVAL_MS,
+  debounceHealthStatus,
   healthStatus,
   inventoryView,
   measurementSchedule,
@@ -93,9 +94,12 @@ async function panel(request, env, ctx) {
   if (auth) return auth;
   // Panel read quota: one open tab used to poll every 60s and scan the
   // whole 24h + 180d on every load (~8M rows/day vs the 5M/day D1 free
-  // read limit). Cached loads share one 60s server-side copy; only an
+  // read limit). Cached loads share one server-side copy; only an
   // explicit refresh (?fresh=1) re-queries. Never cache an error: auth
   // already ran above, and only a 200 response is stored below.
+  // The cache is 5 min, matching the panel's 5 min auto-refresh, so the
+  // DB is hit at most once per refresh cycle instead of once a minute
+  // (2026-12-08: reads were at the 5M/day cap with a 60s cache).
   const fresh = new URL(request.url).searchParams.get("fresh") === "1";
   if (!fresh && typeof caches !== "undefined") {
     const hit = await caches.default.match(PANEL_CACHE_URL).catch(() => null);
@@ -323,7 +327,7 @@ async function panel(request, env, ctx) {
   if (!fresh && ctx && typeof caches !== "undefined") {
     // The live response keeps no-store; the stored copy is a separate
     // Response with a cacheable header, so caches.default.put accepts it.
-    const toCache = json(payload, 200, { "cache-control": "public, max-age=60" });
+    const toCache = json(payload, 200, { "cache-control": "public, max-age=300" });
     ctx.waitUntil(caches.default.put(PANEL_CACHE_URL, toCache));
   }
   return response;
@@ -726,25 +730,45 @@ async function ingest(request, env) {
         failedLogins: health.failed_logins_5min,
       })
     : null;
-  const healthCols = health ? ", health_status = ?, health_json = ?, health_updated_at = ?" : "";
-  const healthVals = health ? [status, JSON.stringify(health), seenAt] : [];
+  // Debounce (2026-12-08): the raw status can flip every 10 s round
+  // when latency hovers near the threshold, and every flip used to write
+  // a health event (632 events in 24 h on one machine, ~2 per minute of
+  // pure churn). Only the confirmed status is stored and only its change
+  // writes an event. The pending state rides inside health_json, so no
+  // migration is needed; the frontend ignores the extra fields.
+  let confirmedStatus = status;
+  let storedHealth = health;
   if (health && status) {
-    const prev = await env.DB.prepare("SELECT health_status FROM machines WHERE id = ?").bind(machineId).first();
+    const prev = await env.DB.prepare("SELECT health_status, health_json FROM machines WHERE id = ?").bind(machineId).first();
     const prevStatus = prev?.health_status || "normal";
-    if (prevStatus !== status) {
+    let prevPending = {};
+    try {
+      prevPending = JSON.parse(prev?.health_json || "{}");
+    } catch {
+      prevPending = {};
+    }
+    const debounced = debounceHealthStatus({
+      raw: status,
+      confirmed: prevStatus,
+      pendingStatus: typeof prevPending._pending_status === "string" ? prevPending._pending_status : null,
+      pendingCount: Number.isInteger(prevPending._pending_count) ? prevPending._pending_count : 0,
+    });
+    confirmedStatus = debounced.confirmed;
+    storedHealth = { ...health, _pending_status: debounced.pendingStatus, _pending_count: debounced.pendingCount };
+    if (prevStatus !== confirmedStatus) {
       if (prevStatus !== "normal") {
         // Close the open event from the previous abnormal status.
         statements.push(
           env.DB.prepare("UPDATE health_events SET ended_at = ? WHERE machine_id = ? AND ended_at IS NULL").bind(seenAt, machineId),
         );
       }
-      if (status !== "normal") {
+      if (confirmedStatus !== "normal") {
         // Open a new event + prune events older than 24 h.
         statements.push(
           env.DB.prepare(
             `INSERT INTO health_events (id, machine_id, status, started_at, ended_at, peak_json)
              VALUES (?, ?, ?, ?, NULL, ?)`,
-          ).bind(crypto.randomUUID(), machineId, status, seenAt, JSON.stringify(health)),
+          ).bind(crypto.randomUUID(), machineId, confirmedStatus, seenAt, JSON.stringify(health)),
         );
         statements.push(
           env.DB.prepare("DELETE FROM health_events WHERE machine_id = ? AND started_at < ?").bind(
@@ -755,6 +779,8 @@ async function ingest(request, env) {
       }
     }
   }
+  const healthCols = health ? ", health_status = ?, health_json = ?, health_updated_at = ?" : "";
+  const healthVals = health ? [confirmedStatus, JSON.stringify(storedHealth), seenAt] : [];
   if (purity.purity) {
     const report = purity.purity;
     statements.push(

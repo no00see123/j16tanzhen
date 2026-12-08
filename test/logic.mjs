@@ -3,11 +3,13 @@ import {
   BURST_MIN,
   DAYPARTS,
   EXPIRY_SOON_DAYS,
+  HEALTH_DEBOUNCE_ROUNDS,
   HEARTBEAT_INTERVAL_MS,
   MIN_PROBE_VERSION,
   PURITY_INTERVAL_MS,
   REGIONS,
   daypartAt,
+  debounceHealthStatus,
   eveningHint,
   expiryMark,
   feeCurrencySymbol,
@@ -203,6 +205,23 @@ assert(healthStatus({ latencyBad: false, alert: false, failedLogins: 60 }) === "
 assert(healthStatus({ latencyBad: true, alert: false, failedLogins: 0 }) === "congested", "latency bad with normal metrics is congestion");
 assert(healthStatus({ latencyBad: false, alert: false, failedLogins: 0 }) === "normal", "everything normal is normal");
 assert(healthStatus({ latencyBad: true, alert: true, failedLogins: 60 }) === "attack", "attack beats scanning");
+
+// Health debounce (2026-12-08): a new status only becomes confirmed
+// after 3 consecutive rounds showing it, so a status hovering near the
+// threshold does not write an event on every flip.
+assert(HEALTH_DEBOUNCE_ROUNDS === 3, "debounce is 3 rounds (30 s at a 10 s probe interval)");
+const debouncedFlap = debounceHealthStatus({ raw: "congested", confirmed: "normal", pendingStatus: null, pendingCount: 0 });
+assert(debouncedFlap.confirmed === "normal" && debouncedFlap.pendingStatus === "congested" && debouncedFlap.pendingCount === 1, "first abnormal round only starts pending, does not confirm");
+const debouncedSecond = debounceHealthStatus({ raw: "congested", confirmed: "normal", pendingStatus: "congested", pendingCount: 1 });
+assert(debouncedSecond.confirmed === "normal" && debouncedSecond.pendingCount === 2, "second abnormal round still does not confirm");
+const debouncedThird = debounceHealthStatus({ raw: "congested", confirmed: "normal", pendingStatus: "congested", pendingCount: 2 });
+assert(debouncedThird.confirmed === "congested" && debouncedThird.pendingStatus === null && debouncedThird.pendingCount === 0, "third consecutive abnormal round confirms and clears pending");
+const debouncedBack = debounceHealthStatus({ raw: "normal", confirmed: "normal", pendingStatus: "congested", pendingCount: 2 });
+assert(debouncedBack.confirmed === "normal" && debouncedBack.pendingStatus === null && debouncedBack.pendingCount === 0, "going back to normal before confirmation clears pending");
+const debouncedSwitch = debounceHealthStatus({ raw: "attack", confirmed: "normal", pendingStatus: "congested", pendingCount: 2 });
+assert(debouncedSwitch.confirmed === "normal" && debouncedSwitch.pendingStatus === "attack" && debouncedSwitch.pendingCount === 1, "a different raw status restarts pending from 1");
+const debouncedStay = debounceHealthStatus({ raw: "congested", confirmed: "congested", pendingStatus: null, pendingCount: 0 });
+assert(debouncedStay.confirmed === "congested" && debouncedStay.pendingStatus === null, "a raw status equal to confirmed stays confirmed with no pending");
 assert(PURITY_INTERVAL_MS === 24 * 60 * 60 * 1000, "purity is daily");
 assert(HEARTBEAT_INTERVAL_MS === 10 * 60 * 1000, "heartbeat is 10 minutes");
 assert(MIN_PROBE_VERSION === 2, "probe version gate");
@@ -386,10 +405,14 @@ assert(!worker.includes('(machine?.role || "direct") === "direct"'), "the direct
 assert(worker.includes("directIds"), "panel must skip measurements for landing/relay");
 assert(worker.includes("measurementSchedule"), "panel must return the per-machine schedule");
 // PR10 (PR #22): panel read quota — interconnect only needs this week
-// and last week, and panel loads share one 60s server cache.
+// and last week, and panel loads share one server cache. The cache is
+// 5 min (2026-12-08), matching the panel's 5 min auto-refresh, after
+// reads hit the 5M/day cap with a 60s cache.
 assert(worker.includes("week_key IN (?, ?)"), "panel interconnect query must only take this week and last week, not 180 days");
 assert(worker.includes("recentWeekKeys"), "panel must use recentWeekKeys for the interconnect window");
-assert(worker.includes("caches.default"), "panel must share one 60s server cache across tabs");
+assert(worker.includes("caches.default"), "panel must share one server cache across tabs");
+assert(worker.includes("max-age=300"), "panel cache must be 5 min, matching the panel auto-refresh");
+assert(!worker.includes("max-age=60"), "the old 60s panel cache must be gone");
 assert(worker.includes("fresh=1"), "a fresh refresh must bypass the cache with ?fresh=1");
 assert(!/PANEL_SECRET\s*[:=]\s*["']/.test(worker), "worker must not assign a secret");
 // Health (attack detection, 2026-12-07): snapshot piggybacked on the
