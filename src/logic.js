@@ -117,6 +117,36 @@ export function healthStatus({ latencyBad, alert, failedLogins }) {
   return "normal";
 }
 
+// Debounce the raw health status (2026-12-08): the raw status can flip
+// every 10 s round when latency hovers near the threshold, and every
+// flip used to write a health event (632 events in 24 h on one machine,
+// ~2 per minute of pure churn). A new status only becomes confirmed
+// after HEALTH_DEBOUNCE_ROUNDS consecutive rounds showing it; until
+// then the confirmed status stays. Returns the confirmed status plus
+// the pending state the Worker stores (in health_json) for the next
+// round. A real abnormality still gets recorded, just up to 30 s late.
+export const HEALTH_DEBOUNCE_ROUNDS = 3;
+export function debounceHealthStatus({ raw, confirmed, pendingStatus, pendingCount }) {
+  let nextPendingStatus = pendingStatus;
+  let nextPendingCount = pendingCount;
+  let nextConfirmed = confirmed;
+  if (raw === confirmed) {
+    nextPendingStatus = null;
+    nextPendingCount = 0;
+  } else if (pendingStatus === raw) {
+    nextPendingCount = pendingCount + 1;
+  } else {
+    nextPendingStatus = raw;
+    nextPendingCount = 1;
+  }
+  if (nextPendingCount >= HEALTH_DEBOUNCE_ROUNDS) {
+    nextConfirmed = raw;
+    nextPendingStatus = null;
+    nextPendingCount = 0;
+  }
+  return { confirmed: nextConfirmed, pendingStatus: nextPendingStatus, pendingCount: nextPendingCount };
+}
+
 export function showsInterconnect(role) {
   return role === "direct" || role === "relay" || role === "landing";
 }
