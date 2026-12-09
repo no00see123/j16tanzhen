@@ -9,6 +9,49 @@ export const BURST_MIN = 10;
 export const BURST_MAX = 20;
 export const EXPIRY_SOON_DAYS = 30;
 
+// The three ISPs a direct machine measures latency to, in panel order.
+export const ISPS = ["telecom", "unicom", "mobile"];
+
+// Per-machine ISP toggle (2026-12-09): parse the machines.enabled_isps
+// column. NULL/empty/invalid means all ISPs (backward compatible); a JSON
+// array like '["unicom"]' means only those. Unknown names are dropped.
+// Returns null for "all", or an array (possibly empty = measure none).
+export function parseEnabledIsps(value) {
+  if (value == null || value === "") return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  return parsed.filter((isp) => ISPS.includes(isp));
+}
+
+// Filter a targets list to only the enabled ISPs. null means all.
+export function filterTargetsByIsps(targets, enabledIsps) {
+  if (enabledIsps == null) return targets;
+  const wanted = new Set(enabledIsps);
+  return targets.filter((target) => wanted.has(target.isp));
+}
+
+// Machines-row update throttle (2026-12-09): the ingest used to UPDATE
+// the machines row every 10 s round (last_seen_at + health), ~8640 writes
+// a day per direct machine, even when nothing changed. Now the row is
+// only written when the confirmed health status changed, when the
+// debounce pending state changed, or when this long has passed since
+// the last write — whichever comes first. last_seen_at stays fresh
+// enough for the 15-minute offline threshold, and the 4 health numbers
+// stay fresh enough for the 5-minute panel refresh.
+export const MACHINE_UPDATE_THROTTLE_MS = 60 * 1000;
+export function shouldUpdateMachine({ confirmedChanged, pendingChanged, lastUpdateAt, now }) {
+  if (confirmedChanged || pendingChanged) return true;
+  if (lastUpdateAt == null) return true;
+  const last = new Date(lastUpdateAt).getTime();
+  if (!Number.isFinite(last)) return true;
+  return now - last >= MACHINE_UPDATE_THROTTLE_MS;
+}
+
 export const REGIONS = [
   { id: "sg", label: "新加坡" },
   { id: "jp", label: "日本" },

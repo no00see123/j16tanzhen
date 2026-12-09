@@ -5,6 +5,8 @@ import {
   EXPIRY_SOON_DAYS,
   HEALTH_DEBOUNCE_ROUNDS,
   HEARTBEAT_INTERVAL_MS,
+  ISPS,
+  MACHINE_UPDATE_THROTTLE_MS,
   MIN_PROBE_VERSION,
   PURITY_INTERVAL_MS,
   REGIONS,
@@ -13,6 +15,7 @@ import {
   eveningHint,
   expiryMark,
   feeCurrencySymbol,
+  filterTargetsByIsps,
   healthStatus,
   inDaypart,
   inventoryLines,
@@ -25,6 +28,7 @@ import {
   nextInterconnectAt,
   nextPurityAt,
   normalizeFeeAmount,
+  parseEnabledIsps,
   parseHealth,
   parseInterconnect,
   parseInventory,
@@ -33,6 +37,7 @@ import {
   probeInterconnectPayload,
   purityDue,
   recentWeekKeys,
+  shouldUpdateMachine,
   weekKey,
 } from "../src/logic.js";
 
@@ -222,6 +227,33 @@ const debouncedSwitch = debounceHealthStatus({ raw: "attack", confirmed: "normal
 assert(debouncedSwitch.confirmed === "normal" && debouncedSwitch.pendingStatus === "attack" && debouncedSwitch.pendingCount === 1, "a different raw status restarts pending from 1");
 const debouncedStay = debounceHealthStatus({ raw: "congested", confirmed: "congested", pendingStatus: null, pendingCount: 0 });
 assert(debouncedStay.confirmed === "congested" && debouncedStay.pendingStatus === null, "a raw status equal to confirmed stays confirmed with no pending");
+
+// Per-machine ISP toggle (2026-12-09): which ISPs a direct machine
+// measures. NULL = all (backward compatible); a JSON array restricts it.
+assert(JSON.stringify(ISPS) === JSON.stringify(["telecom", "unicom", "mobile"]), "the ISP list is telecom, unicom, mobile in panel order");
+assert(parseEnabledIsps(null) === null, "a null enabled_isps means all ISPs");
+assert(parseEnabledIsps("") === null, "an empty enabled_isps means all ISPs");
+assert(parseEnabledIsps("not json") === null, "an invalid enabled_isps means all ISPs");
+assert(JSON.stringify(parseEnabledIsps('["unicom"]')) === JSON.stringify(["unicom"]), "a JSON array restricts to those ISPs");
+assert(JSON.stringify(parseEnabledIsps('["unicom","bogus"]')) === JSON.stringify(["unicom"]), "unknown ISP names are dropped");
+assert(JSON.stringify(parseEnabledIsps("[]")) === JSON.stringify([]), "an empty array means measure no ISP");
+const sampleTargets = [{ isp: "telecom" }, { isp: "unicom" }, { isp: "mobile" }];
+assert(filterTargetsByIsps(sampleTargets, null).length === 3, "a null filter keeps all targets");
+assert(JSON.stringify(filterTargetsByIsps(sampleTargets, ["unicom"]).map((t) => t.isp)) === JSON.stringify(["unicom"]), "a filter keeps only the enabled ISPs");
+assert(filterTargetsByIsps(sampleTargets, []).length === 0, "an empty filter keeps no targets");
+
+// Machines-row update throttle (2026-12-09): the row is only written
+// when the confirmed status changed, when the debounce pending state
+// changed, or when 60 s have passed since the last write.
+assert(MACHINE_UPDATE_THROTTLE_MS === 60 * 1000, "the machines-row throttle is 60 s");
+const nowMs = Date.now();
+assert(shouldUpdateMachine({ confirmedChanged: true, pendingChanged: false, lastUpdateAt: nowMs, now: nowMs }) === true, "a confirmed status change always writes the machines row");
+assert(shouldUpdateMachine({ confirmedChanged: false, pendingChanged: true, lastUpdateAt: nowMs, now: nowMs }) === true, "a pending-state change always writes the machines row");
+assert(shouldUpdateMachine({ confirmedChanged: false, pendingChanged: false, lastUpdateAt: null, now: nowMs }) === true, "a never-updated row always writes");
+assert(shouldUpdateMachine({ confirmedChanged: false, pendingChanged: false, lastUpdateAt: nowMs, now: nowMs }) === false, "an unchanged row within 60 s is skipped");
+assert(shouldUpdateMachine({ confirmedChanged: false, pendingChanged: false, lastUpdateAt: nowMs - 59 * 1000, now: nowMs }) === false, "an unchanged row 59 s after the last write is skipped");
+assert(shouldUpdateMachine({ confirmedChanged: false, pendingChanged: false, lastUpdateAt: nowMs - 60 * 1000, now: nowMs }) === true, "an unchanged row 60 s after the last write is written");
+assert(shouldUpdateMachine({ confirmedChanged: false, pendingChanged: false, lastUpdateAt: "not a date", now: nowMs }) === true, "an unreadable last-update time writes");
 assert(PURITY_INTERVAL_MS === 24 * 60 * 60 * 1000, "purity is daily");
 assert(HEARTBEAT_INTERVAL_MS === 10 * 60 * 1000, "heartbeat is 10 minutes");
 assert(MIN_PROBE_VERSION === 2, "probe version gate");
@@ -401,6 +433,18 @@ assert(worker.includes("heartbeat"), "ingest must accept heartbeats");
 assert(worker.includes("min_probe_version"), "config must tell probes the minimum version");
 assert(worker.includes("purity_due"), "config must say whether purity is due");
 assert(worker.includes("measuresLatency"), "panel/config must gate latency on role");
+assert(worker.includes("filterTargetsByIsps"), "probe config must filter targets by the machine's enabled ISPs");
+assert(worker.includes("parseEnabledIsps"), "probe config and panel must parse enabled_isps");
+assert(worker.includes("enabled_isps"), "the machines row must carry the per-machine ISP toggle");
+assert(worker.includes("updateMachineIsps"), "there must be an endpoint to set a machine's enabled ISPs");
+assert(worker.includes("/isps"), "the ISP endpoint must live under /api/admin/machines/:id/isps");
+assert(worker.includes("shouldUpdateMachine"), "ingest must throttle the machines-row UPDATE");
+assert(worker.includes("needsMachineUpdate"), "ingest must skip the machines-row UPDATE when nothing changed");
+assert(worker.includes("health_updated_at"), "the throttle must read the last machines-row write time");
+assert(app.includes("enabledIsps"), "the panel must know each machine's enabled ISPs");
+assert(app.includes("data-isp-toggle"), "the latency section must have ISP checkboxes");
+assert(app.includes("toggleIsp"), "toggling an ISP checkbox must save it");
+assert(app.includes("/isps"), "the panel must call the ISP endpoint");
 assert(!worker.includes('(machine?.role || "direct") === "direct"'), "the direct-only interconnect gate must be gone");
 assert(worker.includes("directIds"), "panel must skip measurements for landing/relay");
 assert(worker.includes("measurementSchedule"), "panel must return the per-machine schedule");
@@ -428,6 +472,11 @@ const migration11 = fs.readFileSync(new URL("../migrations/0011_add_health.sql",
 assert(migration11.includes("ALTER TABLE machines ADD COLUMN health_status"), "0011 must add health_status");
 assert(migration11.includes("CREATE TABLE health_events"), "0011 must create health_events");
 assert(migration11.includes("started_at"), "health_events must keep the start time");
+// Per-machine ISP toggle + machines-row throttle (2026-12-09): 0012 adds
+// the enabled_isps column. NULL means all ISPs (backward compatible).
+const migration12 = fs.readFileSync(new URL("../migrations/0012_machine_isp_toggle.sql", import.meta.url), "utf8");
+assert(migration12.includes("ALTER TABLE machines ADD COLUMN enabled_isps"), "0012 must add enabled_isps");
+assert(!/DROP\s+TABLE/i.test(migration12), "0012 must not drop tables");
 // Fix (2026-12-07): deleteMachine must clean up health_events, or the
 // D1 foreign key (enforced by default) blocks deleting any machine
 // that ever had an abnormal event.
