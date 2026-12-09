@@ -445,6 +445,7 @@ assert(app.includes("enabledIsps"), "the panel must know each machine's enabled 
 assert(app.includes("data-isp-toggle"), "the latency section must have ISP checkboxes");
 assert(app.includes("toggleIsp"), "toggling an ISP checkbox must save it");
 assert(app.includes("/isps"), "the panel must call the ISP endpoint");
+assert(app.includes("box.checked = !box.checked"), "a failed ISP save must flip the checkbox back at once instead of silently reverting on refresh");
 assert(!worker.includes('(machine?.role || "direct") === "direct"'), "the direct-only interconnect gate must be gone");
 assert(worker.includes("directIds"), "panel must skip measurements for landing/relay");
 assert(worker.includes("measurementSchedule"), "panel must return the per-machine schedule");
