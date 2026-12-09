@@ -2,14 +2,17 @@ import {
   HEALTH_LATENCY_BAD_MS,
   HEARTBEAT_INTERVAL_MS,
   INTERCONNECT_RETENTION_MS,
+  ISPS,
   MIN_PROBE_VERSION,
   PURITY_INTERVAL_MS,
   debounceHealthStatus,
+  filterTargetsByIsps,
   healthStatus,
   inventoryView,
   measurementSchedule,
   measuresHealth,
   measuresLatency,
+  parseEnabledIsps,
   parseHealth,
   parseInterconnect,
   parseInventory,
@@ -18,10 +21,10 @@ import {
   probeInterconnectPayload,
   purityDue,
   recentWeekKeys,
+  shouldUpdateMachine,
   weekKey,
 } from "./logic.js";
 
-const ISPS = ["telecom", "unicom", "mobile"];
 const ROLES = ["direct", "relay", "landing"];
 const BUCKET_MS = 5 * 60 * 1000;
 const RETENTION_MS = 24 * 60 * 60 * 1000;
@@ -65,6 +68,8 @@ async function handleApi(request, env, url, ctx) {
     if (request.method === "POST" && probePath) return setProbePaused(request, env, probePath[1]);
     const tokenPath = /^\/api\/admin\/machines\/([0-9a-f-]{36})\/token$/i.exec(url.pathname);
     if (request.method === "POST" && tokenPath) return rotateIngestToken(request, env, tokenPath[1]);
+    const ispsPath = /^\/api\/admin\/machines\/([0-9a-f-]{36})\/isps$/i.exec(url.pathname);
+    if (request.method === "PUT" && ispsPath) return updateMachineIsps(request, env, ispsPath[1]);
     return json({ error: "not_found" }, 404);
   } catch (error) {
     console.error(error);
@@ -112,7 +117,7 @@ async function panel(request, env, ctx) {
             m.probe_paused, m.route_status, m.purity_json,
             m.purity_fraud_score, m.purity_is_residential, m.purity_is_broadcast,
             m.purity_ip, m.purity_asn, m.purity_as_organization, m.purity_reported_at,
-            m.health_status, m.health_json, m.health_updated_at,
+            m.health_status, m.health_json, m.health_updated_at, m.enabled_isps,
             m.plan_name, m.cpu_label, m.memory_label, m.traffic_label, m.expires_on,
             m.fee_cents, m.fee_period, m.fee_currency, m.sort_order,
             t.token_plain AS ingest_token
@@ -270,6 +275,9 @@ async function panel(request, env, ctx) {
     check_port: machine.check_port ?? 443,
     probe_paused: machine.probe_paused === 1,
     route_status: machine.route_status,
+    // Per-machine ISP toggle (2026-12-09): null = all ISPs. The panel
+    // uses this to show only the enabled ISPs' numbers and checkboxes.
+    enabled_isps: parseEnabledIsps(machine.enabled_isps),
     offline: isOffline(machine.last_seen_at, now.getTime()),
     routes: routesByMachine.get(machine.id) ?? {},
     backtrace: backtraceByMachine.get(machine.id) ?? null,
@@ -508,6 +516,28 @@ async function setProbePaused(request, env, id) {
   return json({ ok: true, paused: body.value.paused });
 }
 
+// Per-machine ISP toggle (2026-12-09): set which ISPs a direct machine
+// measures. Body: { enabled_isps: ["unicom"] } or { enabled_isps: null }
+// for all ISPs. An empty array means measure none. Unknown ISP names
+// are rejected. The probe picks it up on its next config fetch (10 s),
+// and the panel cache is invalidated so the checkboxes update at once.
+async function updateMachineIsps(request, env, id) {
+  const auth = await requirePanel(request, env);
+  if (auth) return auth;
+  const body = await readJson(request);
+  if (body.error) return json({ error: body.error }, 400);
+  const enabled = body.value?.enabled_isps;
+  if (enabled !== null && !Array.isArray(enabled)) return json({ error: "invalid_isps" }, 400);
+  if (enabled != null && !enabled.every((isp) => ISPS.includes(isp))) return json({ error: "invalid_isps" }, 400);
+  const existing = await env.DB.prepare("SELECT id FROM machines WHERE id = ?").bind(id).first();
+  if (!existing) return json({ error: "not_found" }, 404);
+  await env.DB.prepare("UPDATE machines SET enabled_isps = ? WHERE id = ?")
+    .bind(enabled == null ? null : JSON.stringify(enabled), id)
+    .run();
+  await invalidatePanelCache();
+  return json({ ok: true, enabled_isps: enabled });
+}
+
 async function replaceTargets(request, env) {
   const auth = await requirePanel(request, env);
   if (auth) return auth;
@@ -562,7 +592,7 @@ async function probeConfig(request, env) {
   const now = new Date();
   const [targets, machine, interconnectTargets, filled] = await Promise.all([
     env.DB.prepare("SELECT id, isp, label, host, port FROM targets").all(),
-    env.DB.prepare("SELECT probe_paused, role, purity_reported_at, purity_ip FROM machines WHERE id = ?").bind(machineId).first(),
+    env.DB.prepare("SELECT probe_paused, role, purity_reported_at, purity_ip, enabled_isps FROM machines WHERE id = ?").bind(machineId).first(),
     env.DB.prepare("SELECT id, label, host, port FROM interconnect_targets").all(),
     env.DB.prepare(
       "SELECT daypart FROM interconnect_samples WHERE machine_id = ? AND week_key = ?",
@@ -572,6 +602,12 @@ async function probeConfig(request, env) {
   ]);
   const role = machine?.role || "direct";
   const order = new Map(ISPS.map((isp, index) => [isp, index]));
+  // Per-machine ISP toggle (2026-12-09): only the enabled ISPs are
+  // returned, so the probe never measures (and never writes) a disabled
+  // one. NULL = all ISPs. The probe itself needs no change.
+  const enabledTargets = measuresLatency(role)
+    ? filterTargetsByIsps(targets.results, parseEnabledIsps(machine?.enabled_isps))
+    : [];
   // Role-based measurement: only direct machines receive latency
   // targets. Landing/relay get an empty list, which the probe treats
   // as "do not measure latency". Purity is daily for direct + landing
@@ -585,12 +621,10 @@ async function probeConfig(request, env) {
     min_probe_version: MIN_PROBE_VERSION,
     paused: machine?.probe_paused === 1,
     method: "tcp",
-    targets: measuresLatency(role)
-      ? targets.results
-        .slice()
-        .sort((a, b) => order.get(a.isp) - order.get(b.isp))
-        .map((target) => ({ ...target, port: target.port ?? 80 }))
-      : [],
+    targets: enabledTargets
+      .slice()
+      .sort((a, b) => order.get(a.isp) - order.get(b.isp))
+      .map((target) => ({ ...target, port: target.port ?? 80 })),
     purity_due: purityDue(role, machine?.purity_reported_at, now),
     purity_ip: machine?.purity_ip || null,
     purity_interval_seconds: PURITY_INTERVAL_MS / 1000,
@@ -736,10 +770,18 @@ async function ingest(request, env) {
   // pure churn). Only the confirmed status is stored and only its change
   // writes an event. The pending state rides inside health_json, so no
   // migration is needed; the frontend ignores the extra fields.
+  // Machines-row throttle (2026-12-09): the row used to be UPDATE'd on
+  // every 10 s round (~8640 writes a day per direct machine) even when
+  // nothing changed. Now it is only written when the confirmed status
+  // changed, when the debounce pending state changed, or when 60 s have
+  // passed since the last write. last_seen_at stays fresh enough for
+  // the 15-minute offline threshold, and the 4 health numbers stay
+  // fresh enough for the 5-minute panel refresh.
   let confirmedStatus = status;
   let storedHealth = health;
+  let needsMachineUpdate = !health || !!purity.purity;
   if (health && status) {
-    const prev = await env.DB.prepare("SELECT health_status, health_json FROM machines WHERE id = ?").bind(machineId).first();
+    const prev = await env.DB.prepare("SELECT health_status, health_json, health_updated_at FROM machines WHERE id = ?").bind(machineId).first();
     const prevStatus = prev?.health_status || "normal";
     let prevPending = {};
     try {
@@ -747,15 +789,25 @@ async function ingest(request, env) {
     } catch {
       prevPending = {};
     }
+    const prevPendingStatus = typeof prevPending._pending_status === "string" ? prevPending._pending_status : null;
+    const prevPendingCount = Number.isInteger(prevPending._pending_count) ? prevPending._pending_count : 0;
     const debounced = debounceHealthStatus({
       raw: status,
       confirmed: prevStatus,
-      pendingStatus: typeof prevPending._pending_status === "string" ? prevPending._pending_status : null,
-      pendingCount: Number.isInteger(prevPending._pending_count) ? prevPending._pending_count : 0,
+      pendingStatus: prevPendingStatus,
+      pendingCount: prevPendingCount,
     });
     confirmedStatus = debounced.confirmed;
     storedHealth = { ...health, _pending_status: debounced.pendingStatus, _pending_count: debounced.pendingCount };
-    if (prevStatus !== confirmedStatus) {
+    const confirmedChanged = prevStatus !== confirmedStatus;
+    const pendingChanged = debounced.pendingStatus !== prevPendingStatus || debounced.pendingCount !== prevPendingCount;
+    needsMachineUpdate = shouldUpdateMachine({
+      confirmedChanged,
+      pendingChanged,
+      lastUpdateAt: prev?.health_updated_at,
+      now: Date.now(),
+    }) || !!purity.purity;
+    if (confirmedChanged) {
       if (prevStatus !== "normal") {
         // Close the open event from the previous abnormal status.
         statements.push(
@@ -781,6 +833,10 @@ async function ingest(request, env) {
   }
   const healthCols = health ? ", health_status = ?, health_json = ?, health_updated_at = ?" : "";
   const healthVals = health ? [confirmedStatus, JSON.stringify(storedHealth), seenAt] : [];
+  // The machines row is only written when it needs to be (see above).
+  // Skipping it does not lose latency data: the measurement upserts
+  // above are separate statements in the same batch.
+  if (needsMachineUpdate) {
   if (purity.purity) {
     const report = purity.purity;
     statements.push(
@@ -814,6 +870,7 @@ async function ingest(request, env) {
     statements.push(
       env.DB.prepare(`UPDATE machines SET last_seen_at = ?${healthCols} WHERE id = ?`).bind(seenAt, ...healthVals, machineId),
     );
+  }
   }
   const storedRouteStatus = backtrace.rows || routes.routes.length > 0 ? "ok" : routeStatus;
   if (storedRouteStatus) {

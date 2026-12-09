@@ -212,6 +212,11 @@ h1 { font-size: var(--text-h1); line-height: 1.2; margin: 0; }
 /* Current values: 13px muted label over a 36px bold tabular mono number
    in the saturated ISP colour. The biggest numbers on the card. */
 .current-values { display: flex; flex-wrap: wrap; gap: 0.35rem 1rem; margin: 0; }
+/* Per-machine ISP toggle (2026-12-09): small checkboxes above the
+   latency numbers. Unchecked = that ISP is not measured or written. */
+.isp-toggle { display: flex; gap: 0.9rem; margin: 0 0 0.3rem; font-size: 0.82rem; color: var(--muted); }
+.isp-toggle label { display: inline-flex; align-items: center; gap: 0.25rem; cursor: pointer; }
+.isp-toggle input { accent-color: var(--accent); }
 .current-value { display: flex; flex-direction: column; gap: 0; flex: 1 1 0; min-width: 0; border-right: 1px solid var(--line-faint); padding-right: 1rem; }
 .current-value:last-child { border-right: none; padding-right: 0; }
 .cv-label { font-size: 13px; font-weight: 600; color: var(--muted); font-family: var(--font-mono); }

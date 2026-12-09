@@ -187,6 +187,13 @@ document.addEventListener("change", (event) => {
   applyIngress(event.target.value);
 });
 
+// Per-machine ISP toggle (2026-12-09): a checkbox change saves at once.
+document.addEventListener("change", (event) => {
+  const box = event.target;
+  if (!box.dataset || !box.dataset.ispToggle || !box.dataset.machine) return;
+  toggleIsp(box.dataset.machine);
+});
+
 document.addEventListener("input", (event) => {
   const input = event.target;
   if (!(input instanceof HTMLInputElement) || !input.form || input.form.id !== "targets") return;
@@ -1016,11 +1023,22 @@ function latestPoint(machine, key) {
   return series.length ? series[series.length - 1] : null;
 }
 
+// Per-machine ISP toggle (2026-12-09): the enabled ISPs for a machine.
+// machine.enabled_isps is null = all ISPs, or an array like ["unicom"].
+function enabledIsps(machine) {
+  const enabled = machine.enabled_isps;
+  if (enabled == null) return ISPS;
+  const wanted = new Set(enabled);
+  return ISPS.filter((isp) => wanted.has(isp.key));
+}
+
 // PR9: latency numbers are 36px/800 in the ISP colour, with a 13px peak
 // sub-line. latestMs stays (tests + overview use it); the card uses the
 // raw last bucket so the peak is the true bucket max, never an average.
+// Only enabled ISPs are shown (2026-12-09 ISP toggle); a disabled ISP
+// has no number at all, its line just stops in the chart.
 function currentValuesHtml(machine) {
-  const parts = ISPS.map((isp) => {
+  const parts = enabledIsps(machine).map((isp) => {
     const last = latestPoint(machine, isp.key);
     if (!last || last.avg_ms == null) {
       return `<span class="current-value" style="--swatch:${isp.color}"><span class="cv-label">${isp.name}</span><span class="cv-num cv-num-text">无采样</span><span class="cv-sub">—</span></span>`;
@@ -1036,10 +1054,12 @@ function currentValuesHtml(machine) {
 }
 
 // PR9: one status word (with a 12px dot), never a dot alone.
+// Only enabled ISPs count (2026-12-09 ISP toggle); a disabled ISP
+// failing (or having no data) must not flag the machine.
 function statusWord(machine) {
   if (machine.probe_paused) return { text: "已暂停", kind: "silent" };
   if (machine.offline) return { text: "离线", kind: "bad" };
-  const latestFailed = ISPS.some((isp) => {
+  const latestFailed = enabledIsps(machine).some((isp) => {
     const series = machine.series[isp.key] || [];
     const last = series[series.length - 1];
     return last && last.total > 0 && last.fail === last.total;
@@ -1061,9 +1081,19 @@ function machineCard(machine, index = 0, total = 1, targets = []) {
   // latency series. Landing/relay cards have no latency module at all —
   // no numbers, no chart. Styling is untouched.
   const measuresLatency = machine.schedule?.measures_latency !== false;
+  // Per-machine ISP toggle (2026-12-09): which ISPs this machine
+  // measures. Unchecking one stops its probes (and its writes) within
+  // 10 s; the chart line just stops. The checkboxes save on change.
+  const ispToggle = measuresLatency
+    ? `<div class="isp-toggle">${ISPS.map((isp) => {
+        const on = enabledIsps(machine).some((item) => item.key === isp.key);
+        return `<label><input type="checkbox" data-isp-toggle="${esc(isp.key)}" data-machine="${esc(machine.id)}"${on ? " checked" : ""}>${isp.name}</label>`;
+      }).join("")}</div>`
+    : "";
   const latency = measuresLatency
     ? `
     <section class="latency">
+      ${ispToggle}
       ${currentValuesHtml(machine)}
       <div class="chart-host" data-chart="${esc(machine.id)}"></div>
     </section>`
@@ -1606,6 +1636,22 @@ async function toggleProbe(id, paused) {
   const result = await api(`/api/admin/machines/${id}/probe`, {
     method: "POST",
     body: JSON.stringify({ paused: !paused }),
+  });
+  if (!result.response.ok) formError = errorText(result.data.error);
+  skipCapture = true;
+  refresh(true);
+}
+
+// Per-machine ISP toggle (2026-12-09): collect the checked ISPs on this
+// card and save them. All checked saves null (= all ISPs); none checked
+// saves an empty array (= measure no latency).
+async function toggleIsp(machineId) {
+  const card = document.querySelector(`.card[data-machine-id="${machineId}"]`);
+  const boxes = card ? [...card.querySelectorAll("input[data-isp-toggle]")] : [];
+  const enabled = boxes.filter((box) => box.checked).map((box) => box.dataset.ispToggle);
+  const result = await api(`/api/admin/machines/${machineId}/isps`, {
+    method: "PUT",
+    body: JSON.stringify({ enabled_isps: enabled.length === ISPS.length ? null : enabled }),
   });
   if (!result.response.ok) formError = errorText(result.data.error);
   skipCapture = true;
