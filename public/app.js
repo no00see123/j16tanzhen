@@ -191,7 +191,7 @@ document.addEventListener("change", (event) => {
 document.addEventListener("change", (event) => {
   const box = event.target;
   if (!box.dataset || !box.dataset.ispToggle || !box.dataset.machine) return;
-  toggleIsp(box.dataset.machine);
+  toggleIsp(box.dataset.machine, box);
 });
 
 document.addEventListener("input", (event) => {
@@ -1644,16 +1644,21 @@ async function toggleProbe(id, paused) {
 
 // Per-machine ISP toggle (2026-12-09): collect the checked ISPs on this
 // card and save them. All checked saves null (= all ISPs); none checked
-// saves an empty array (= measure no latency).
-async function toggleIsp(machineId) {
+// saves an empty array (= measure no latency). On failure the checkbox
+// is flipped back at once so the failure is visible where it happened,
+// instead of the toggle looking saved until a refresh reverts it.
+async function toggleIsp(machineId, box) {
   const card = document.querySelector(`.card[data-machine-id="${machineId}"]`);
   const boxes = card ? [...card.querySelectorAll("input[data-isp-toggle]")] : [];
-  const enabled = boxes.filter((box) => box.checked).map((box) => box.dataset.ispToggle);
+  const enabled = boxes.filter((item) => item.checked).map((item) => item.dataset.ispToggle);
   const result = await api(`/api/admin/machines/${machineId}/isps`, {
     method: "PUT",
     body: JSON.stringify({ enabled_isps: enabled.length === ISPS.length ? null : enabled }),
   });
-  if (!result.response.ok) formError = errorText(result.data.error);
+  if (!result.response.ok) {
+    if (box) box.checked = !box.checked;
+    formError = errorText(result.data.error);
+  }
   skipCapture = true;
   refresh(true);
 }
