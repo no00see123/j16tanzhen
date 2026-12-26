@@ -172,7 +172,7 @@ async function panel(request, env, ctx) {
     // Health events, last 24 h only. The table only ever holds
     // abnormal events (a few rows a day at most), so this is cheap.
     env.DB.prepare(
-      `SELECT machine_id, status, started_at, ended_at, peak_json
+      `SELECT machine_id, status, started_at, ended_at, peak_json, exceed_rounds
        FROM health_events
        WHERE started_at >= ?
        ORDER BY started_at DESC`,
@@ -192,6 +192,7 @@ async function panel(request, env, ctx) {
       status: row.status,
       started_at: row.started_at,
       ended_at: row.ended_at,
+      exceed_rounds: row.exceed_rounds || 0,
       peak: parseJsonObject(row.peak_json),
     });
   }
@@ -820,6 +821,15 @@ async function ingest(request, env) {
       lastUpdateAt: prev?.health_updated_at,
       now: Date.now(),
     }) || !!purity.purity;
+    // Exceedance counting (2026-12-26): measurements are discrete 10 s
+    // samples with no continuity, so stability is counted sample by
+    // sample — every round whose worst latency is over 600 ms (or
+    // failed) is +1 on the open event. The 24 h sum weights sustained
+    // congestion more than a brief spike, in proportion to duration.
+    // Extra writes are bounded by exceedance rounds only (a normal
+    // line adds ~0; even a machine over threshold all day adds at most
+    // 8640/day, well inside the D1 write budget).
+    const lineExceedance = isLatencyBad({ maxLatency, anyFailed, wasAbnormal: false });
     if (confirmedChanged) {
       if (prevStatus !== "normal") {
         // Close the open event from the previous abnormal status.
@@ -831,9 +841,9 @@ async function ingest(request, env) {
         // Open a new event + prune events older than 24 h.
         statements.push(
           env.DB.prepare(
-            `INSERT INTO health_events (id, machine_id, status, started_at, ended_at, peak_json)
-             VALUES (?, ?, ?, ?, NULL, ?)`,
-          ).bind(crypto.randomUUID(), machineId, confirmedStatus, seenAt, JSON.stringify(health)),
+            `INSERT INTO health_events (id, machine_id, status, started_at, ended_at, peak_json, exceed_rounds)
+             VALUES (?, ?, ?, ?, NULL, ?, ?)`,
+          ).bind(crypto.randomUUID(), machineId, confirmedStatus, seenAt, JSON.stringify(health), lineExceedance ? 1 : 0),
         );
         statements.push(
           env.DB.prepare("DELETE FROM health_events WHERE machine_id = ? AND started_at < ?").bind(
@@ -842,6 +852,13 @@ async function ingest(request, env) {
           ),
         );
       }
+    } else if (confirmedStatus !== "normal" && lineExceedance) {
+      // Same abnormal episode, another over-threshold sample: +1.
+      statements.push(
+        env.DB.prepare(
+          "UPDATE health_events SET exceed_rounds = exceed_rounds + 1 WHERE machine_id = ? AND ended_at IS NULL",
+        ).bind(machineId),
+      );
     }
   }
   const healthCols = health ? ", health_status = ?, health_json = ?, health_updated_at = ?" : "";

@@ -493,6 +493,14 @@ assert(installSh.includes("Restart=always"), "the probe service must restart on 
 assert(installSh.includes("systemctl enable"), "the probe service must be enabled for boot");
 assert(installSh.includes("@reboot"), "installer must keep an @reboot fallback without systemd");
 assert(!/expir/i.test(installSh.replace(/#[^\n]*/g, "")), "installer must not stop the probe based on expiry");
+// Exceedance counting (2026-12-26): +1 per over-threshold sample on
+// the open event; panel shows the 24 h total as the stability number.
+assert(worker.includes("exceed_rounds"), "ingest/panel must carry exceed_rounds");
+assert(worker.includes("exceed_rounds = exceed_rounds + 1"), "each over-threshold round must count +1");
+assert(worker.includes("lineExceedance"), "ingest must detect raw over-threshold rounds");
+assert(app.includes("exceed_rounds"), "panel must show exceedance rounds");
+const migration13 = fs.readFileSync(new URL("../migrations/0013_health_event_exceed_rounds.sql", import.meta.url), "utf8");
+assert(migration13.includes("ALTER TABLE health_events ADD COLUMN exceed_rounds"), "0013 must add exceed_rounds");
 const migration11 = fs.readFileSync(new URL("../migrations/0011_add_health.sql", import.meta.url), "utf8");
 assert(migration11.includes("ALTER TABLE machines ADD COLUMN health_status"), "0011 must add health_status");
 assert(migration11.includes("CREATE TABLE health_events"), "0011 must create health_events");
