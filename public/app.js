@@ -1553,10 +1553,15 @@ function healthHtml(machine) {
       ? Math.max(0, Math.round((new Date(event.ended_at).getTime() - new Date(event.started_at).getTime()) / 1000))
       : null;
     const durText = dur == null ? "进行中" : dur >= 60 ? `持续 ${Math.round(dur / 60)} 分钟` : `持续 ${dur} 秒`;
-    return `<li>${esc(localTime(event.started_at))} · ${esc(HEALTH_STATUS_TEXT[event.status] || event.status)} · ${esc(peakText.join("，") || "—")} · ${esc(durText)}</li>`;
+    const roundsText = event.exceed_rounds ? ` · 超阈值 ${event.exceed_rounds} 轮` : "";
+    return `<li>${esc(localTime(event.started_at))} · ${esc(HEALTH_STATUS_TEXT[event.status] || event.status)} · ${esc(peakText.join("，") || "—")} · ${esc(durText)}${esc(roundsText)}</li>`;
   }).join("");
+  // Headline stability number (2026-12-26): total over-threshold
+  // samples in 24 h (each 10 s round over 600 ms is +1), with the
+  // episode count beside it for detail.
+  const lineExceedRounds = lineEvents.reduce((sum, event) => sum + (event.exceed_rounds || 0), 0);
   const eventsHtml = lineEvents.length || machineEvents.length
-    ? `${lineEvents.length ? `<details class="health-events"><summary>24 小时异常线路记录（${lineEvents.length}）</summary><ul>${eventLines(lineEvents)}</ul></details>` : ""}${machineEvents.length ? `<details class="health-events"><summary>24 小时机器异常记录（${machineEvents.length}）</summary><ul>${eventLines(machineEvents)}</ul></details>` : ""}`
+    ? `${lineEvents.length ? `<details class="health-events"><summary>24 小时异常线路记录（超阈值 ${lineExceedRounds} 轮 · ${lineEvents.length} 次）</summary><ul>${eventLines(lineEvents)}</ul></details>` : ""}${machineEvents.length ? `<details class="health-events"><summary>24 小时机器异常记录（${machineEvents.length}）</summary><ul>${eventLines(machineEvents)}</ul></details>` : ""}`
     : `<p class="health-events-empty">24 小时内无异常</p>`;
   return `<section class="health"><h3>机器状态</h3>
     <div class="health-main">

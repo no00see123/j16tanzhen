@@ -114,7 +114,24 @@ export function measuresHealth(role) {
 
 // Health status thresholds (starting values, tune from real peaks).
 export const HEALTH_FAILED_LOGINS_THRESHOLD = 50; // in a 5-minute window
-export const HEALTH_LATENCY_BAD_MS = 1000; // any ISP latency above this, or a failed probe
+// Enter abnormal when the worst ISP latency is above this, or a probe
+// failed. Was 1000 ms; lowered to 600 on 2026-12-26 at the user's
+// request — real ~1000 ms spikes were not being recorded.
+export const HEALTH_LATENCY_BAD_MS = 600;
+// Leave abnormal only when the worst ISP latency falls to/below this.
+// The 600/400 hysteresis band stops latency hovering near one line
+// from flapping the status every round.
+export const HEALTH_LATENCY_RECOVER_MS = 400;
+
+// Is this round's latency "bad" for health purposes? A failed probe is
+// always bad. Otherwise hysteresis applies: from normal, bad starts
+// above HEALTH_LATENCY_BAD_MS; once abnormal, it stays bad until the
+// worst latency recovers to HEALTH_LATENCY_RECOVER_MS or below.
+export function isLatencyBad({ maxLatency, anyFailed, wasAbnormal }) {
+  if (anyFailed) return true;
+  if (maxLatency == null) return false;
+  return wasAbnormal ? maxLatency > HEALTH_LATENCY_RECOVER_MS : maxLatency > HEALTH_LATENCY_BAD_MS;
+}
 
 // Lenient parse: a malformed health field is dropped, never a 400 —
 // it must not lose the latency data in the same report.
@@ -160,15 +177,16 @@ export function healthStatus({ latencyBad, alert, failedLogins }) {
   return "normal";
 }
 
-// Debounce the raw health status (2026-12-08): the raw status can flip
-// every 10 s round when latency hovers near the threshold, and every
-// flip used to write a health event (632 events in 24 h on one machine,
-// ~2 per minute of pure churn). A new status only becomes confirmed
-// after HEALTH_DEBOUNCE_ROUNDS consecutive rounds showing it; until
-// then the confirmed status stays. Returns the confirmed status plus
-// the pending state the Worker stores (in health_json) for the next
-// round. A real abnormality still gets recorded, just up to 30 s late.
-export const HEALTH_DEBOUNCE_ROUNDS = 3;
+// Status confirmation is immediate (2026-12-26). The old 3-round
+// (30 s) debounce, combined with the old 1000 ms threshold, filtered
+// out real spikes the user could see — ~1000 ms jumps never reached
+// the anomaly records and the 24 h count sat at 0. Flap protection
+// now comes from the latency hysteresis in isLatencyBad (enter above
+// 600 ms, leave at/below 400 ms), not from delaying confirmation, so
+// a spike records in the round it happens. The pending-state plumbing
+// is kept so the stored shape does not change; with 1 round it simply
+// confirms at once.
+export const HEALTH_DEBOUNCE_ROUNDS = 1;
 export function debounceHealthStatus({ raw, confirmed, pendingStatus, pendingCount }) {
   let nextPendingStatus = pendingStatus;
   let nextPendingCount = pendingCount;

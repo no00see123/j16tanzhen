@@ -133,6 +133,60 @@ stop_old_probe() {
   echo "已停止旧探针 pid $old_pid"
 }
 
+# Autostart (2026-12-26): the probe keeps running as long as the
+# machine is up. It must survive reboot (e.g. expiry shutdown, then
+# renewal) and crashes without anyone re-running this installer.
+# Package expiry dates are display-only inventory in the panel;
+# nothing here stops the probe at expiry.
+start_with_systemd() {
+  [[ "$(id -u)" -eq 0 ]] || return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+  [[ -d /run/systemd/system ]] || return 1
+  local python_bin
+  python_bin="$(command -v python3)" || return 1
+  systemctl stop j16probe.service >/dev/null 2>&1 || true
+  stop_old_probe
+  cat > /etc/systemd/system/j16probe.service <<EOF
+[Unit]
+Description=j16tanzhen latency probe
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/bin/sh -c "exec $python_bin $DIR/j16probe.py --config $DIR/config.json >> $DIR/probe.log 2>&1"
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  if ! systemctl daemon-reload || ! systemctl restart j16probe.service; then
+    systemctl disable j16probe.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/j16probe.service
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    return 1
+  fi
+  systemctl enable j16probe.service >/dev/null 2>&1 || echo "警告: j16probe 服务已启动，但开机自启 enable 失败，请手动检查 systemctl status j16probe。" >&2
+  rm -f "$DIR/probe.pid"
+  echo "探针已装为 systemd 服务 j16probe：开机自启，崩了自动重启。日志: $DIR/probe.log"
+}
+
+install_cron_autostart() {
+  command -v crontab >/dev/null 2>&1 || return 1
+  local python_bin
+  python_bin="$(command -v python3)" || return 1
+  local line="@reboot nohup $python_bin $DIR/j16probe.py --config $DIR/config.json >>$DIR/probe.log 2>&1 &"
+  local existing
+  existing="$(crontab -l 2>/dev/null | grep -v 'j16probe\.py' || true)"
+  if [[ -n "$existing" ]]; then
+    printf '%s\n%s\n' "$existing" "$line" | crontab - || return 1
+  else
+    printf '%s\n' "$line" | crontab - || return 1
+  fi
+  echo "探针已加 @reboot 开机自启（无 systemd 时的兜底）。"
+}
+
 main() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -189,12 +243,16 @@ with open(path, "w", encoding="utf-8") as handle:
 os.chmod(path, 0o600)
 PY
 
-  stop_old_probe
-
   export PATH="/usr/sbin:/sbin:/usr/bin:/bin:${PATH:-}"
-  nohup python3 "$DIR/j16probe.py" --config "$DIR/config.json" >>"$DIR/probe.log" 2>&1 &
-  echo $! >"$DIR/probe.pid"
-  echo "探针已用当前代码在后台运行。日志: $DIR/probe.log"
+  if start_with_systemd; then
+    :
+  else
+    stop_old_probe
+    nohup python3 "$DIR/j16probe.py" --config "$DIR/config.json" >>"$DIR/probe.log" 2>&1 &
+    echo $! >"$DIR/probe.pid"
+    install_cron_autostart || true
+    echo "探针已用当前代码在后台运行。日志: $DIR/probe.log"
+  fi
   echo "再次执行安装命令会停掉旧进程并启动新代码。"
   if [[ -n "$backtrace_bin" ]]; then
     echo "回程使用 $backtrace_bin。第一次运行就会执行 backtrace ${BACKTRACE_VERSION}。"
