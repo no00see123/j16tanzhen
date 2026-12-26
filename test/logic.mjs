@@ -4,6 +4,8 @@ import {
   DAYPARTS,
   EXPIRY_SOON_DAYS,
   HEALTH_DEBOUNCE_ROUNDS,
+  HEALTH_LATENCY_BAD_MS,
+  HEALTH_LATENCY_RECOVER_MS,
   HEARTBEAT_INTERVAL_MS,
   ISPS,
   MACHINE_UPDATE_THROTTLE_MS,
@@ -20,6 +22,7 @@ import {
   inDaypart,
   inventoryLines,
   inventoryView,
+  isLatencyBad,
   measurementSchedule,
   measuresHealth,
   measuresLatency,
@@ -211,20 +214,30 @@ assert(healthStatus({ latencyBad: true, alert: false, failedLogins: 0 }) === "co
 assert(healthStatus({ latencyBad: false, alert: false, failedLogins: 0 }) === "normal", "everything normal is normal");
 assert(healthStatus({ latencyBad: true, alert: true, failedLogins: 60 }) === "attack", "attack beats scanning");
 
-// Health debounce (2026-12-08): a new status only becomes confirmed
-// after 3 consecutive rounds showing it, so a status hovering near the
-// threshold does not write an event on every flip.
-assert(HEALTH_DEBOUNCE_ROUNDS === 3, "debounce is 3 rounds (30 s at a 10 s probe interval)");
+// Latency hysteresis + immediate confirmation (2026-12-26): enter
+// abnormal above 600 ms, leave at/below 400 ms, confirm in the same
+// round. The old 1000 ms threshold + 3-round debounce hid real spikes
+// and left the anomaly count at 0.
+assert(HEALTH_LATENCY_BAD_MS === 600, "latency is bad above 600 ms");
+assert(HEALTH_LATENCY_RECOVER_MS === 400, "latency recovers at/below 400 ms");
+assert(isLatencyBad({ maxLatency: 601, anyFailed: false, wasAbnormal: false }) === true, "601 ms from normal is bad");
+assert(isLatencyBad({ maxLatency: 1000, anyFailed: false, wasAbnormal: false }) === true, "a 1000 ms spike from normal is bad");
+assert(isLatencyBad({ maxLatency: 600, anyFailed: false, wasAbnormal: false }) === false, "exactly 600 ms from normal is not bad yet");
+assert(isLatencyBad({ maxLatency: 160, anyFailed: false, wasAbnormal: false }) === false, "normal latency is not bad");
+assert(isLatencyBad({ maxLatency: 500, anyFailed: false, wasAbnormal: true }) === true, "500 ms while abnormal stays bad (hysteresis)");
+assert(isLatencyBad({ maxLatency: 401, anyFailed: false, wasAbnormal: true }) === true, "401 ms while abnormal stays bad");
+assert(isLatencyBad({ maxLatency: 400, anyFailed: false, wasAbnormal: true }) === false, "400 ms while abnormal recovers");
+assert(isLatencyBad({ maxLatency: 160, anyFailed: false, wasAbnormal: true }) === false, "back to normal latency recovers");
+assert(isLatencyBad({ maxLatency: null, anyFailed: true, wasAbnormal: false }) === true, "a failed probe is bad");
+assert(isLatencyBad({ maxLatency: 160, anyFailed: true, wasAbnormal: false }) === true, "any failed ISP is bad even if another is fast");
+assert(isLatencyBad({ maxLatency: null, anyFailed: false, wasAbnormal: false }) === false, "no results is not bad");
+assert(HEALTH_DEBOUNCE_ROUNDS === 1, "status confirmation is immediate (1 round)");
 const debouncedFlap = debounceHealthStatus({ raw: "congested", confirmed: "normal", pendingStatus: null, pendingCount: 0 });
-assert(debouncedFlap.confirmed === "normal" && debouncedFlap.pendingStatus === "congested" && debouncedFlap.pendingCount === 1, "first abnormal round only starts pending, does not confirm");
-const debouncedSecond = debounceHealthStatus({ raw: "congested", confirmed: "normal", pendingStatus: "congested", pendingCount: 1 });
-assert(debouncedSecond.confirmed === "normal" && debouncedSecond.pendingCount === 2, "second abnormal round still does not confirm");
-const debouncedThird = debounceHealthStatus({ raw: "congested", confirmed: "normal", pendingStatus: "congested", pendingCount: 2 });
-assert(debouncedThird.confirmed === "congested" && debouncedThird.pendingStatus === null && debouncedThird.pendingCount === 0, "third consecutive abnormal round confirms and clears pending");
-const debouncedBack = debounceHealthStatus({ raw: "normal", confirmed: "normal", pendingStatus: "congested", pendingCount: 2 });
-assert(debouncedBack.confirmed === "normal" && debouncedBack.pendingStatus === null && debouncedBack.pendingCount === 0, "going back to normal before confirmation clears pending");
-const debouncedSwitch = debounceHealthStatus({ raw: "attack", confirmed: "normal", pendingStatus: "congested", pendingCount: 2 });
-assert(debouncedSwitch.confirmed === "normal" && debouncedSwitch.pendingStatus === "attack" && debouncedSwitch.pendingCount === 1, "a different raw status restarts pending from 1");
+assert(debouncedFlap.confirmed === "congested" && debouncedFlap.pendingStatus === null && debouncedFlap.pendingCount === 0, "first abnormal round confirms at once");
+const debouncedRecover = debounceHealthStatus({ raw: "normal", confirmed: "congested", pendingStatus: null, pendingCount: 0 });
+assert(debouncedRecover.confirmed === "normal" && debouncedRecover.pendingStatus === null, "recovery confirms at once");
+const debouncedSwitch = debounceHealthStatus({ raw: "attack", confirmed: "congested", pendingStatus: null, pendingCount: 0 });
+assert(debouncedSwitch.confirmed === "attack" && debouncedSwitch.pendingStatus === null, "switching abnormal status confirms at once");
 const debouncedStay = debounceHealthStatus({ raw: "congested", confirmed: "congested", pendingStatus: null, pendingCount: 0 });
 assert(debouncedStay.confirmed === "congested" && debouncedStay.pendingStatus === null, "a raw status equal to confirmed stays confirmed with no pending");
 
@@ -469,6 +482,17 @@ assert(worker.includes("health_events"), "ingest/panel must use the health_event
 assert(worker.includes("health_status"), "machines must store the health status");
 assert(worker.includes("health_json"), "machines must store the health snapshot");
 assert(worker.includes("measuresHealth"), "config must gate health on role");
+// Anomaly recording fix + probe autostart (2026-12-26): latency
+// hysteresis in ingest, and the installer registers autostart so the
+// probe survives reboot/crash with no expiry-based stop logic.
+assert(worker.includes("isLatencyBad"), "ingest must apply latency hysteresis");
+assert(worker.includes("maxLatency"), "ingest must track the worst ISP latency");
+const installSh = fs.readFileSync(new URL("../probe/install.sh", import.meta.url), "utf8");
+assert(installSh.includes("j16probe.service"), "installer must register a systemd service for autostart");
+assert(installSh.includes("Restart=always"), "the probe service must restart on crash");
+assert(installSh.includes("systemctl enable"), "the probe service must be enabled for boot");
+assert(installSh.includes("@reboot"), "installer must keep an @reboot fallback without systemd");
+assert(!/expir/i.test(installSh.replace(/#[^\n]*/g, "")), "installer must not stop the probe based on expiry");
 const migration11 = fs.readFileSync(new URL("../migrations/0011_add_health.sql", import.meta.url), "utf8");
 assert(migration11.includes("ALTER TABLE machines ADD COLUMN health_status"), "0011 must add health_status");
 assert(migration11.includes("CREATE TABLE health_events"), "0011 must create health_events");

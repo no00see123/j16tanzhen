@@ -1,5 +1,4 @@
 import {
-  HEALTH_LATENCY_BAD_MS,
   HEARTBEAT_INTERVAL_MS,
   INTERCONNECT_RETENTION_MS,
   ISPS,
@@ -9,6 +8,7 @@ import {
   filterTargetsByIsps,
   healthStatus,
   inventoryView,
+  isLatencyBad,
   measurementSchedule,
   measuresHealth,
   measuresLatency,
@@ -666,7 +666,8 @@ async function ingest(request, env) {
   const statements = [];
   let bucket = null;
   let accepted = 0;
-  let latencyBad = false;
+  let maxLatency = null;
+  let anyFailed = false;
   let targetsById = new Map();
   if (hasResults || hasRouteInput) {
     const targetRows = await env.DB.prepare("SELECT id, isp, host, port FROM targets").all();
@@ -677,7 +678,11 @@ async function ingest(request, env) {
     if (parsed.error) return json({ error: parsed.error }, 400);
     bucket = bucketStart(parsed.at);
     accepted = parsed.results.length;
-    latencyBad = parsed.results.some((r) => !r.ok || (r.latency != null && r.latency > HEALTH_LATENCY_BAD_MS));
+    anyFailed = parsed.results.some((r) => !r.ok);
+    maxLatency = parsed.results.reduce(
+      (worst, r) => (r.latency != null && (worst == null || r.latency > worst) ? r.latency : worst),
+      null,
+    );
     statements.push(
       ...parsed.results.map((result) =>
         env.DB.prepare(
@@ -757,19 +762,17 @@ async function ingest(request, env) {
   // Health snapshot + status (direct machines only). The snapshot is
   // piggybacked on the existing last_seen_at UPDATE below — 0 extra
   // rows, 0 extra writes. Events are written only on status change.
-  const status = health
-    ? healthStatus({
-        latencyBad,
-        alert: health.alert === true,
-        failedLogins: health.failed_logins_5min,
-      })
-    : null;
-  // Debounce (2026-12-08): the raw status can flip every 10 s round
-  // when latency hovers near the threshold, and every flip used to write
-  // a health event (632 events in 24 h on one machine, ~2 per minute of
-  // pure churn). Only the confirmed status is stored and only its change
-  // writes an event. The pending state rides inside health_json, so no
-  // migration is needed; the frontend ignores the extra fields.
+  //
+  // Latency hysteresis + immediate confirmation (2026-12-26): enter
+  // abnormal above 600 ms (or on a failed probe), leave only at/below
+  // 400 ms, and confirm in the same round. The old combination — a
+  // 1000 ms threshold plus a 3-round (30 s) debounce — filtered out
+  // real spikes the user could see, leaving the anomaly count at 0.
+  // The previous confirmed status drives hysteresis, so it is read
+  // before the status is computed. Only the confirmed status is
+  // stored and only its change writes an event; the pending state
+  // rides inside health_json, so no migration is needed.
+  //
   // Machines-row throttle (2026-12-09): the row used to be UPDATE'd on
   // every 10 s round (~8640 writes a day per direct machine) even when
   // nothing changed. Now it is only written when the confirmed status
@@ -777,12 +780,22 @@ async function ingest(request, env) {
   // passed since the last write. last_seen_at stays fresh enough for
   // the 15-minute offline threshold, and the 4 health numbers stay
   // fresh enough for the 5-minute panel refresh.
-  let confirmedStatus = status;
+  let confirmedStatus = null;
   let storedHealth = health;
   let needsMachineUpdate = !health || !!purity.purity;
-  if (health && status) {
+  if (health) {
     const prev = await env.DB.prepare("SELECT health_status, health_json, health_updated_at FROM machines WHERE id = ?").bind(machineId).first();
     const prevStatus = prev?.health_status || "normal";
+    const latencyBad = isLatencyBad({
+      maxLatency,
+      anyFailed,
+      wasAbnormal: prevStatus === "congested" || prevStatus === "attack",
+    });
+    const status = healthStatus({
+      latencyBad,
+      alert: health.alert === true,
+      failedLogins: health.failed_logins_5min,
+    });
     let prevPending = {};
     try {
       prevPending = JSON.parse(prev?.health_json || "{}");
