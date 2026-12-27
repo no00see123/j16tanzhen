@@ -194,6 +194,13 @@ document.addEventListener("change", (event) => {
   toggleIsp(box.dataset.machine, box);
 });
 
+// Per-machine anomaly threshold (2026-12-28): saves on change.
+document.addEventListener("change", (event) => {
+  const input = event.target;
+  if (!input.dataset || input.dataset.threshold === undefined || !input.dataset.machine) return;
+  saveThreshold(input.dataset.machine, input);
+});
+
 document.addEventListener("input", (event) => {
   const input = event.target;
   if (!(input instanceof HTMLInputElement) || !input.form || input.form.id !== "targets") return;
@@ -1088,7 +1095,7 @@ function machineCard(machine, index = 0, total = 1, targets = []) {
     ? `<div class="isp-toggle">${ISPS.map((isp) => {
         const on = enabledIsps(machine).some((item) => item.key === isp.key);
         return `<label><input type="checkbox" data-isp-toggle="${esc(isp.key)}" data-machine="${esc(machine.id)}"${on ? " checked" : ""}>${isp.name}</label>`;
-      }).join("")}</div>`
+      }).join("")}<label>异常阈值 <input type="number" data-threshold data-machine="${esc(machine.id)}" data-prev="${esc(machine.anomaly_threshold_ms ?? 600)}" min="100" max="10000" step="50" value="${esc(machine.anomaly_threshold_ms ?? 600)}"> ms</label></div>`
     : "";
   const latency = measuresLatency
     ? `
@@ -1487,12 +1494,14 @@ const HEALTH_STATUS_TEXT = {
   attack: "疑似被打",
   congested: "线路拥堵",
   scanning: "正在被扫",
+  load: "负载异常",
 };
 const HEALTH_STATUS_KIND = {
   normal: "ok",
   attack: "bad",
   congested: "soon",
   scanning: "scan",
+  load: "soon",
 };
 
 function formatBps(bps) {
@@ -1540,8 +1549,12 @@ function healthHtml(machine) {
   // is a pure line event (latency bad, machine fine). Attack and scanning
   // are machine events (the machine is over threshold or being hit).
   const lineEvents = events.filter((event) => event.status === "congested");
-  const machineEvents = events.filter((event) => event.status === "attack" || event.status === "scanning");
-  const eventLines = (list) => list.map((event) => {
+  const machineEvents = events.filter((event) => event.status === "attack" || event.status === "scanning" || event.status === "load");
+  // Cap the rendered list (2026-12-28): a badly congested machine can
+  // produce 1500+ episodes a day; rendering them all is unreadable and
+  // heavy. Totals in the header still cover the full 24 h.
+  const EVENT_LIST_CAP = 50;
+  const eventLines = (list) => list.slice(0, EVENT_LIST_CAP).map((event) => {
     const peak = event.peak || {};
     const peakText = [];
     if (peak.peak_cpu != null) peakText.push(`CPU ${Math.round(peak.peak_cpu)}%`);
@@ -1555,7 +1568,7 @@ function healthHtml(machine) {
     const durText = dur == null ? "进行中" : dur >= 60 ? `持续 ${Math.round(dur / 60)} 分钟` : `持续 ${dur} 秒`;
     const roundsText = event.exceed_rounds ? ` · 超阈值 ${event.exceed_rounds} 轮` : "";
     return `<li>${esc(localTime(event.started_at))} · ${esc(HEALTH_STATUS_TEXT[event.status] || event.status)} · ${esc(peakText.join("，") || "—")} · ${esc(durText)}${esc(roundsText)}</li>`;
-  }).join("");
+  }).join("") + (list.length > EVENT_LIST_CAP ? `<li>仅显示最近 ${EVENT_LIST_CAP} 条，共 ${list.length} 次</li>` : "");
   // Headline stability number (2026-12-26): total over-threshold
   // samples in 24 h (each 10 s round over 600 ms is +1), with the
   // episode count beside it for detail.
@@ -1662,6 +1675,29 @@ async function toggleIsp(machineId, box) {
   });
   if (!result.response.ok) {
     if (box) box.checked = !box.checked;
+    formError = errorText(result.data.error);
+  }
+  skipCapture = true;
+  refresh(true);
+}
+
+// Per-machine anomaly threshold (2026-12-28): save the typed value;
+// on failure restore the previous value at once, like the ISP toggle.
+async function saveThreshold(machineId, input) {
+  const value = Number(input.value);
+  if (!Number.isInteger(value) || value < 100 || value > 10000) {
+    input.value = input.dataset.prev;
+    formError = "异常阈值需为 100–10000 的整数毫秒";
+    skipCapture = true;
+    refresh(true);
+    return;
+  }
+  const result = await api(`/api/admin/machines/${machineId}/threshold`, {
+    method: "PUT",
+    body: JSON.stringify({ anomaly_threshold_ms: value }),
+  });
+  if (!result.response.ok) {
+    input.value = input.dataset.prev;
     formError = errorText(result.data.error);
   }
   skipCapture = true;

@@ -4,6 +4,7 @@ import {
   ISPS,
   MIN_PROBE_VERSION,
   PURITY_INTERVAL_MS,
+  anomalyThresholdMs,
   debounceHealthStatus,
   filterTargetsByIsps,
   healthStatus,
@@ -70,6 +71,8 @@ async function handleApi(request, env, url, ctx) {
     if (request.method === "POST" && tokenPath) return rotateIngestToken(request, env, tokenPath[1]);
     const ispsPath = /^\/api\/admin\/machines\/([0-9a-f-]{36})\/isps$/i.exec(url.pathname);
     if (request.method === "PUT" && ispsPath) return updateMachineIsps(request, env, ispsPath[1]);
+    const thresholdPath = /^\/api\/admin\/machines\/([0-9a-f-]{36})\/threshold$/i.exec(url.pathname);
+    if (request.method === "PUT" && thresholdPath) return updateMachineThreshold(request, env, thresholdPath[1]);
     return json({ error: "not_found" }, 404);
   } catch (error) {
     console.error(error);
@@ -118,6 +121,7 @@ async function panel(request, env, ctx) {
             m.purity_fraud_score, m.purity_is_residential, m.purity_is_broadcast,
             m.purity_ip, m.purity_asn, m.purity_as_organization, m.purity_reported_at,
             m.health_status, m.health_json, m.health_updated_at, m.enabled_isps,
+            m.anomaly_threshold_ms,
             m.plan_name, m.cpu_label, m.memory_label, m.traffic_label, m.expires_on,
             m.fee_cents, m.fee_period, m.fee_currency, m.sort_order,
             t.token_plain AS ingest_token
@@ -279,6 +283,9 @@ async function panel(request, env, ctx) {
     // Per-machine ISP toggle (2026-12-09): null = all ISPs. The panel
     // uses this to show only the enabled ISPs' numbers and checkboxes.
     enabled_isps: parseEnabledIsps(machine.enabled_isps),
+    // Per-machine anomaly threshold (2026-12-28): effective value, so
+    // the panel input shows what ingest actually uses.
+    anomaly_threshold_ms: anomalyThresholdMs(machine.anomaly_threshold_ms),
     offline: isOffline(machine.last_seen_at, now.getTime()),
     routes: routesByMachine.get(machine.id) ?? {},
     backtrace: backtraceByMachine.get(machine.id) ?? null,
@@ -539,6 +546,28 @@ async function updateMachineIsps(request, env, id) {
   return json({ ok: true, enabled_isps: enabled });
 }
 
+// Per-machine anomaly threshold (2026-12-28): each machine is judged
+// against its own normal latency. Body: { anomaly_threshold_ms: 1200 }
+// or { anomaly_threshold_ms: null } to reset to the 600 ms default.
+// Ingest reads it on every round, so it applies within 10 s.
+async function updateMachineThreshold(request, env, id) {
+  const auth = await requirePanel(request, env);
+  if (auth) return auth;
+  const body = await readJson(request);
+  if (body.error) return json({ error: body.error }, 400);
+  const value = body.value?.anomaly_threshold_ms;
+  if (value !== null && anomalyThresholdMs(value) !== value) {
+    return json({ error: "invalid_threshold" }, 400);
+  }
+  const existing = await env.DB.prepare("SELECT id FROM machines WHERE id = ?").bind(id).first();
+  if (!existing) return json({ error: "not_found" }, 404);
+  await env.DB.prepare("UPDATE machines SET anomaly_threshold_ms = ? WHERE id = ?")
+    .bind(value, id)
+    .run();
+  await invalidatePanelCache();
+  return json({ ok: true, anomaly_threshold_ms: anomalyThresholdMs(value) });
+}
+
 async function replaceTargets(request, env) {
   const auth = await requirePanel(request, env);
   if (auth) return auth;
@@ -765,9 +794,10 @@ async function ingest(request, env) {
   // rows, 0 extra writes. Events are written only on status change.
   //
   // Latency hysteresis + immediate confirmation (2026-12-26): enter
-  // abnormal above 600 ms (or on a failed probe), leave only at/below
-  // 400 ms, and confirm in the same round. The old combination — a
-  // 1000 ms threshold plus a 3-round (30 s) debounce — filtered out
+  // abnormal above the machine's threshold (default 600 ms, per-machine
+  // since 2026-12-28; or on a failed probe), leave only at/below two
+  // thirds of it, and confirm in the same round. The old combination —
+  // a 1000 ms threshold plus a 3-round (30 s) debounce — filtered out
   // real spikes the user could see, leaving the anomaly count at 0.
   // The previous confirmed status drives hysteresis, so it is read
   // before the status is computed. Only the confirmed status is
@@ -785,12 +815,14 @@ async function ingest(request, env) {
   let storedHealth = health;
   let needsMachineUpdate = !health || !!purity.purity;
   if (health) {
-    const prev = await env.DB.prepare("SELECT health_status, health_json, health_updated_at FROM machines WHERE id = ?").bind(machineId).first();
+    const prev = await env.DB.prepare("SELECT health_status, health_json, health_updated_at, anomaly_threshold_ms FROM machines WHERE id = ?").bind(machineId).first();
     const prevStatus = prev?.health_status || "normal";
+    const thresholdMs = anomalyThresholdMs(prev?.anomaly_threshold_ms);
     const latencyBad = isLatencyBad({
       maxLatency,
       anyFailed,
       wasAbnormal: prevStatus === "congested" || prevStatus === "attack",
+      thresholdMs,
     });
     const status = healthStatus({
       latencyBad,
@@ -823,13 +855,14 @@ async function ingest(request, env) {
     }) || !!purity.purity;
     // Exceedance counting (2026-12-26): measurements are discrete 10 s
     // samples with no continuity, so stability is counted sample by
-    // sample — every round whose worst latency is over 600 ms (or
-    // failed) is +1 on the open event. The 24 h sum weights sustained
-    // congestion more than a brief spike, in proportion to duration.
+    // sample — every round whose worst latency is over the machine's
+    // threshold (or failed) is +1 on the open event. The 24 h sum
+    // weights sustained congestion more than a brief spike, in
+    // proportion to duration.
     // Extra writes are bounded by exceedance rounds only (a normal
     // line adds ~0; even a machine over threshold all day adds at most
     // 8640/day, well inside the D1 write budget).
-    const lineExceedance = isLatencyBad({ maxLatency, anyFailed, wasAbnormal: false });
+    const lineExceedance = isLatencyBad({ maxLatency, anyFailed, wasAbnormal: false, thresholdMs });
     if (confirmedChanged) {
       if (prevStatus !== "normal") {
         // Close the open event from the previous abnormal status.
