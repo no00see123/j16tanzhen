@@ -114,23 +114,44 @@ export function measuresHealth(role) {
 
 // Health status thresholds (starting values, tune from real peaks).
 export const HEALTH_FAILED_LOGINS_THRESHOLD = 50; // in a 5-minute window
-// Enter abnormal when the worst ISP latency is above this, or a probe
-// failed. Was 1000 ms; lowered to 600 on 2026-12-26 at the user's
-// request — real ~1000 ms spikes were not being recorded.
+// Default per-machine anomaly threshold: enter abnormal when the worst
+// ISP latency is above this, or a probe failed. Was a global 1000 ms,
+// then 600 ms (2026-12-26); made per-machine on 2026-12-28 because an
+// ordinary-route machine whose normal latency already averages above
+// 600 ms would otherwise sit in "abnormal" half the day (2355
+// over-threshold rounds, 1532 episodes in 24 h on the SG machine).
+// Each machine is judged against its own normal: NULL in the database
+// means this default.
 export const HEALTH_LATENCY_BAD_MS = 600;
+export const ANOMALY_THRESHOLD_MIN_MS = 100;
+export const ANOMALY_THRESHOLD_MAX_MS = 10000;
+
+// Effective anomaly threshold for a machine: the stored value when it
+// is a sane integer, otherwise the default.
+export function anomalyThresholdMs(value) {
+  return Number.isInteger(value) && value >= ANOMALY_THRESHOLD_MIN_MS && value <= ANOMALY_THRESHOLD_MAX_MS
+    ? value
+    : HEALTH_LATENCY_BAD_MS;
+}
+
 // Leave abnormal only when the worst ISP latency falls to/below this.
-// The 600/400 hysteresis band stops latency hovering near one line
-// from flapping the status every round.
-export const HEALTH_LATENCY_RECOVER_MS = 400;
+// Two thirds of the enter threshold (600 -> 400), so the hysteresis
+// band scales with the machine's own threshold and latency hovering
+// near one line cannot flap the status every round.
+export function recoverThresholdMs(thresholdMs) {
+  return Math.round(anomalyThresholdMs(thresholdMs) * 2 / 3);
+}
+export const HEALTH_LATENCY_RECOVER_MS = recoverThresholdMs(HEALTH_LATENCY_BAD_MS);
 
 // Is this round's latency "bad" for health purposes? A failed probe is
 // always bad. Otherwise hysteresis applies: from normal, bad starts
-// above HEALTH_LATENCY_BAD_MS; once abnormal, it stays bad until the
-// worst latency recovers to HEALTH_LATENCY_RECOVER_MS or below.
-export function isLatencyBad({ maxLatency, anyFailed, wasAbnormal }) {
+// above the machine's threshold; once abnormal, it stays bad until the
+// worst latency recovers to the recover line or below.
+export function isLatencyBad({ maxLatency, anyFailed, wasAbnormal, thresholdMs }) {
   if (anyFailed) return true;
   if (maxLatency == null) return false;
-  return wasAbnormal ? maxLatency > HEALTH_LATENCY_RECOVER_MS : maxLatency > HEALTH_LATENCY_BAD_MS;
+  const threshold = anomalyThresholdMs(thresholdMs);
+  return wasAbnormal ? maxLatency > recoverThresholdMs(threshold) : maxLatency > threshold;
 }
 
 // Lenient parse: a malformed health field is dropped, never a 400 —
@@ -169,10 +190,16 @@ export function parseHealth(value) {
 }
 
 // Status from this round's latency + health. Precedence:
-// attack > scanning > congested > normal.
+// attack > scanning > load > congested > normal. Line and machine
+// problems stay separate records: congested is latency-only, load is
+// machine-metrics-only (2026-12-28: load spikes used to record nothing
+// when latency stayed fine), attack is both at once, scanning is
+// failed logins. Load and congested cannot co-occur — both together
+// is attack by definition.
 export function healthStatus({ latencyBad, alert, failedLogins }) {
   if (latencyBad && alert) return "attack";
   if (failedLogins != null && failedLogins > HEALTH_FAILED_LOGINS_THRESHOLD) return "scanning";
+  if (alert) return "load";
   if (latencyBad) return "congested";
   return "normal";
 }

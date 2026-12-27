@@ -12,6 +12,7 @@ import {
   MIN_PROBE_VERSION,
   PURITY_INTERVAL_MS,
   REGIONS,
+  anomalyThresholdMs,
   daypartAt,
   debounceHealthStatus,
   eveningHint,
@@ -40,6 +41,7 @@ import {
   probeInterconnectPayload,
   purityDue,
   recentWeekKeys,
+  recoverThresholdMs,
   shouldUpdateMachine,
   weekKey,
 } from "../src/logic.js";
@@ -213,6 +215,22 @@ assert(healthStatus({ latencyBad: false, alert: false, failedLogins: 60 }) === "
 assert(healthStatus({ latencyBad: true, alert: false, failedLogins: 0 }) === "congested", "latency bad with normal metrics is congestion");
 assert(healthStatus({ latencyBad: false, alert: false, failedLogins: 0 }) === "normal", "everything normal is normal");
 assert(healthStatus({ latencyBad: true, alert: true, failedLogins: 60 }) === "attack", "attack beats scanning");
+assert(healthStatus({ latencyBad: false, alert: true, failedLogins: 0 }) === "load", "machine metrics spiking with fine latency is load, recorded separately from line congestion");
+assert(healthStatus({ latencyBad: false, alert: true, failedLogins: 60 }) === "scanning", "scanning beats load");
+
+// Per-machine anomaly threshold (2026-12-28): judged against its own
+// normal; NULL/invalid means the 600 ms default.
+assert(anomalyThresholdMs(null) === 600, "null threshold means the 600 ms default");
+assert(anomalyThresholdMs(1200) === 1200, "a stored threshold is used as-is");
+assert(anomalyThresholdMs(50) === 600, "a too-small threshold falls back to default");
+assert(anomalyThresholdMs(99999) === 600, "a too-large threshold falls back to default");
+assert(anomalyThresholdMs("1200") === 600, "a non-integer threshold falls back to default");
+assert(recoverThresholdMs(600) === 400, "recover line is two thirds of the threshold");
+assert(recoverThresholdMs(1200) === 800, "recover line scales with the machine threshold");
+assert(isLatencyBad({ maxLatency: 1055, anyFailed: false, wasAbnormal: false, thresholdMs: 1200 }) === false, "ordinary-route normal latency is not abnormal under its own threshold");
+assert(isLatencyBad({ maxLatency: 1606, anyFailed: false, wasAbnormal: false, thresholdMs: 1200 }) === true, "a spike above the machine threshold is abnormal");
+assert(isLatencyBad({ maxLatency: 900, anyFailed: false, wasAbnormal: true, thresholdMs: 1200 }) === true, "hysteresis holds abnormal above the scaled recover line");
+assert(isLatencyBad({ maxLatency: 800, anyFailed: false, wasAbnormal: true, thresholdMs: 1200 }) === false, "recovery at the scaled recover line");
 
 // Latency hysteresis + immediate confirmation (2026-12-26): enter
 // abnormal above 600 ms, leave at/below 400 ms, confirm in the same
@@ -501,6 +519,15 @@ assert(worker.includes("lineExceedance"), "ingest must detect raw over-threshold
 assert(app.includes("exceed_rounds"), "panel must show exceedance rounds");
 const migration13 = fs.readFileSync(new URL("../migrations/0013_health_event_exceed_rounds.sql", import.meta.url), "utf8");
 assert(migration13.includes("ALTER TABLE health_events ADD COLUMN exceed_rounds"), "0013 must add exceed_rounds");
+// Per-machine threshold + load records + list cap (2026-12-28).
+assert(worker.includes("anomaly_threshold_ms"), "worker must carry the per-machine anomaly threshold");
+assert(worker.includes("updateMachineThreshold"), "threshold endpoint must exist");
+assert(app.includes("data-threshold"), "panel must offer a per-machine threshold input");
+assert(app.includes("saveThreshold"), "changing the threshold must save it");
+assert(app.includes('"load"') || app.includes("load:"), "panel must know the load status");
+assert(app.includes("EVENT_LIST_CAP"), "anomaly lists must cap rendered entries");
+const migration14 = fs.readFileSync(new URL("../migrations/0014_machine_anomaly_threshold.sql", import.meta.url), "utf8");
+assert(migration14.includes("ALTER TABLE machines ADD COLUMN anomaly_threshold_ms"), "0014 must add anomaly_threshold_ms");
 const migration11 = fs.readFileSync(new URL("../migrations/0011_add_health.sql", import.meta.url), "utf8");
 assert(migration11.includes("ALTER TABLE machines ADD COLUMN health_status"), "0011 must add health_status");
 assert(migration11.includes("CREATE TABLE health_events"), "0011 must create health_events");
